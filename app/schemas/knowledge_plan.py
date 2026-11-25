@@ -50,6 +50,8 @@ class EvidenceCheckItem(StrictModel):
     source_units: list[SourceUnit] = Field(min_length=1, max_length=1000)
     question_type: Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE"] = "SINGLE_CHOICE"
     question_format: Literal["KNOWLEDGE", "UNDERSTANDING", "APPLYING", "ADVANCED"] = "KNOWLEDGE"
+    knowledge_title: str | None = Field(default=None, max_length=200)
+    objective: str | None = Field(default=None, max_length=400)
 
 class EvidenceCheckRequest(StrictModel):
     owner_id: Uuid
@@ -70,11 +72,14 @@ class EvidenceCheckRequest(StrictModel):
 
 class EvidenceCheckResult(StrictModel):
     id: str = Field(min_length=1, max_length=100)
-    status: Literal["OK", "THIN_TEXT", "NO_TEXT", "TITLE_ONLY", "OCR_INCOMPLETE", "INSUFFICIENT_DEPTH", "SOURCE_MISSING"]
+    status: Literal["OK", "THIN_TEXT", "NO_TEXT", "TITLE_ONLY", "OCR_INCOMPLETE", "INSUFFICIENT_DEPTH", "SOURCE_MISSING",
+                    "OBJECTIVE_MISMATCH"]
     body_chars: int = Field(ge=0)
     unit_count: int = Field(ge=0)
     substantive_chars: int = Field(ge=0)
     fact_count: int = Field(ge=0)
+    reason: str = Field(default="", max_length=60)
+    excerpt: str = Field(default="", max_length=600)
 
 class EvidenceCheckResponse(StrictModel):
     contract_version: Literal["knowledge-evidence-check.v1"] = "knowledge-evidence-check.v1"

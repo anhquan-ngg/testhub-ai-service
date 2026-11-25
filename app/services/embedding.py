@@ -52,6 +52,7 @@ class _RequestProgress:
     """Invocation-local send evidence retained on failure and cancellation."""
 
     sends: int = 0
+    slept: float = 0.0
 
 class EmbeddingProvider(Protocol):
     async def embed(self, texts: list[str], task: Task) -> list[list[float]]: ...
@@ -133,7 +134,7 @@ class RateLimiter:
         # Background (indexing) work may use at most this slice of the window so queries always fit.
         self.background_cap = (
             None if per_minute is None or background_share >= 1.0
-            else min(per_minute, max(BATCH_SIZE, int(per_minute * background_share)))
+            else math.floor(per_minute * background_share)
         )
 
     def pause(self, seconds: float) -> None:
@@ -344,7 +345,18 @@ class GoogleEmbeddingProvider:
         self._interactive += interactive
         try:
             if pending:
-                vectors, _ = await self._request(list(pending.values()), task, usage, progress=progress)
+                batch_size = len(pending)
+                if task == "RETRIEVAL_DOCUMENT" and self.limiter.background_cap is not None:
+                    batch_size = min(batch_size, self.limiter.background_cap)
+                if batch_size == 0:
+                    self.stats["throttled"] += 1
+                    raise RagError("RAG_EMBEDDING_RATE_LIMITED", 503, True)
+                pending_texts = list(pending.values())
+                vectors: list[list[float]] = []
+                for offset in range(0, len(pending_texts), batch_size):
+                    batch_vectors, _ = await self._request(
+                        pending_texts[offset:offset + batch_size], task, usage, progress=progress)
+                    vectors.extend(batch_vectors)
                 for key, vector in zip(pending, vectors, strict=True):
                     found[key] = self._cache_put(key, vector)
                 if task == "RETRIEVAL_QUERY" and self._persistent is not None:
@@ -372,7 +384,7 @@ class GoogleEmbeddingProvider:
         """Charge at send under concurrency admission; recheck shared state after waits."""
         if progress is None:
             progress = _RequestProgress()
-        slept, attempt = 0.0, 0
+        attempt = 0
         background = task == "RETRIEVAL_DOCUMENT"
         while True:
             if self._clock() < self._quota_open_until:
@@ -415,11 +427,11 @@ class GoogleEmbeddingProvider:
                     finally:
                         if background and self._indexing_slots is not None:
                             self._indexing_slots.release()
-                    if slept + wait > self.retry_budget:
+                    if progress.slept + wait > self.retry_budget:
                         self.stats["throttled"] += 1
                         raise RagError("RAG_EMBEDDING_RATE_LIMITED", 503, True)
                     await self._sleep(wait)
-                    slept += wait
+                    progress.slept += wait
                 if not response.embeddings or len(response.embeddings) != len(texts):
                     raise RagError("RAG_EMBEDDING_INVALID", 502)
                 return [normalized_vector(item.values or []) for item in response.embeddings], attempt
@@ -449,14 +461,14 @@ class GoogleEmbeddingProvider:
                 if status == 429:
                     # Shared cool-down: concurrent callers back off too; the next acquire() waits it out.
                     self.limiter.pause(delay)
-                if attempt >= self.max_attempts or delay > self.max_backoff or slept + delay > self.retry_budget:
+                if attempt >= self.max_attempts or delay > self.max_backoff or progress.slept + delay > self.retry_budget:
                     raise final from None
                 self.stats["retries"] += 1
                 logger.info("embedding_retry status=%s attempt=%s delay_ms=%s source=%s",
                             status, attempt, round(delay * 1000), "server" if server is not None else "backoff")
                 if status != 429:
                     await self._sleep(delay)
-                    slept += delay
+                    progress.slept += delay
 
     async def _send(self, texts: list[str], task: Task) -> types.EmbedContentResponse:
         return await asyncio.wait_for(self._client.aio.models.embed_content(

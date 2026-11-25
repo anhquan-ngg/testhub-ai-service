@@ -1,4 +1,4 @@
-﻿"""Read ALL source units, prefer numbered headings, and mark inferred topics explicitly."""
+"""Read ALL source units, prefer numbered headings, and mark inferred topics explicitly."""
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -48,21 +48,73 @@ THIN_BODY_CHARS = 150
 FORWARD_WINDOW = 4
 BACKWARD_WINDOW = 12
 MAX_ADDED_UNITS = 12
+MAX_TITLE_CONTINUATION_WORDS = 8
+
+BARE_CODE = re.compile(r"^\s*\d+\s+\S")
+NUMBER_PREFIX = re.compile(r"^\s*(?:\d+(?:\.\d+)*[.)]?|[IVXivx]+[.)])\s+")
+# Roles are judged from a page's own title line; they never depend on a document's wording elsewhere.
+PAGE_ROLES = (
+    ("OBJECTIVES", re.compile(r"^(?:learning\s+)?objectives?\b|^mục\s+tiêu\b", re.IGNORECASE)),
+    ("AGENDA", re.compile(r"^(?:outline|agenda|contents?|table\s+of\s+contents)\b|^mục\s+lục\b", re.IGNORECASE)),
+    ("SUMMARY", re.compile(r"^(?:summary|remarks?|conclusions?|recap|key\s+takeaways?)\b|^(?:tổng\s+kết|tóm\s+tắt|kết\s+luận)\b",
+                           re.IGNORECASE)),
+    ("REFERENCES", re.compile(r"^(?:references?|bibliography|further\s+reading)\b|^tài\s+liệu\s+tham\s+khảo\b", re.IGNORECASE)),
+    ("CLOSING", re.compile(r"^(?:thank\s+you|thanks|q\s*&\s*a|questions\s*\??)(?:\W|$)|^cảm\s+ơn\b", re.IGNORECASE)),
+)
+# Pages that never own a knowledge topic and are never borrowed as evidence for one.
+NONCONTENT_ROLES = frozenset({"OBJECTIVES", "SUMMARY", "REFERENCES", "CLOSING"})
+
+def page_role(text: str) -> str:
+    """Classify a page as OBJECTIVES/AGENDA/SUMMARY/REFERENCES/CLOSING by its title line, else CONTENT."""
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    title = NUMBER_PREFIX.sub("", first, count=1).strip()
+    if not title or len(title) > 40:
+        return "CONTENT"
+    return next((role for role, pattern in PAGE_ROLES if pattern.match(title)), "CONTENT")
+
+def table_row(line: str) -> bool:
+    """Detect a data row that starts with a bare number (ID/code), never a dotted section number.
+
+    A numbered heading has one separator ("1." / "1)" / "1.2") and at most one more digit-bearing
+    word; a record has an unseparated leading value followed by several value-like columns.
+    """
+    if not BARE_CODE.match(line):
+        return False
+    tokens = line.split()
+    values = sum(1 for token in tokens[1:] if re.search(r"\d", token))
+    gaps = len(re.findall(r"\S\s{2,}\S", line))
+    return len(tokens) >= 4 and (values >= 2 or gaps >= 2)
 
 def body_chars(text: str) -> int:
     """Count prose characters, ignoring heading lines, page numbers and dot-leader TOC rows."""
     total = 0
     for raw in text.splitlines():
         line = raw.strip()
-        if len(line) < 4 or re.search(r"\.{3,}|…{2,}", line) or CHAPTER.match(line) or SECTION.match(line):
+        if len(line) < 4 or re.search(r"\.{3,}|…{2,}", line) or CHAPTER.match(line):
+            continue
+        if SECTION.match(line) and not table_row(line):
             continue
         total += len(line)
     return total
 
+def heading_continuation(lines: list[str], index: int) -> str:
+    """Return the wrapped second line of a long heading, or an empty string."""
+    current = lines[index]
+    if len(current) < 30 or re.search(r"[.!?;:,]$", current) or index + 1 >= len(lines):
+        return ""
+    following = lines[index + 1]
+    words = following.split()
+    if (not following[0].islower() or len(words) > MAX_TITLE_CONTINUATION_WORDS or "_" in following
+            or re.search(r"[.!?;:]$", following.removesuffix(")"))
+            or CHAPTER.match(following) or SECTION.match(following) or table_row(following)):
+        return ""
+    return following
+
 def expand_thin_scopes(records: dict[str, dict], meta: dict[str, tuple[str, str | None]],
                        texts: dict[tuple[str, int], str], units: list[tuple[str, int]],
                        unit_codes: dict[tuple[str, int], set[str]],
-                       unit_chapters: dict[tuple[str, int], set[str]]) -> bool:
+                       unit_chapters: dict[tuple[str, int], set[str]],
+                       excluded: set[tuple[str, int]] | None = None) -> bool:
     """Widen heading nodes whose own pages are only a TOC/agenda row or a title-only slide.
 
     Retrieval is scoped to a node's source units, so a node that points only at an
@@ -70,6 +122,7 @@ def expand_thin_scopes(records: dict[str, dict], meta: dict[str, tuple[str, str 
     heading where the real content starts, the contiguous pages that continue it, and
     finally the nearest substantive page before a run of title-only slides.
     """
+    excluded = excluded or set()
     body = {unit: body_chars(text) for unit, text in texts.items()}
     pages = [unit for unit in units if unit[0] != "NOTES"]
     index = {unit: position for position, unit in enumerate(pages)}
@@ -99,13 +152,22 @@ def expand_thin_scopes(records: dict[str, dict], meta: dict[str, tuple[str, str 
                 added |= original[other_key] - own
         if thin(own | added):
             for unit in pages[last + 1:last + 1 + FORWARD_WINDOW]:
+                if unit in excluded:
+                    continue
                 if unit_chapters.get(unit, set()) - {own_chapter}:
                     break
                 if any(other.count(".") <= code.count(".") for other in unit_codes.get(unit, ())):
                     break
                 added.add(unit)
         if thin(own | added):
-            for unit in reversed(pages[max(0, first - BACKWARD_WINDOW):first]):
+            # Include the chapter's overview, but never cross its heading page.
+            chapter_start = max((position for position in range(first + 1)
+                                 if own_chapter in unit_chapters.get(pages[position], ())), default=0)
+            for unit in reversed(pages[max(chapter_start, first - BACKWARD_WINDOW):first]):
+                if unit in excluded:
+                    continue
+                if unit_chapters.get(unit, set()) - {own_chapter}:
+                    break
                 if body[unit] >= THIN_BODY_CHARS:
                     added.add(unit)
                     break
@@ -175,7 +237,11 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
         records[node_id]["source_units"].add(unit)
         return node_id
 
+    roles = {unit: page_role(texts[unit]) if unit[0] != "NOTES" else "CONTENT" for unit in units}
+    excluded = {unit for unit, role in roles.items() if role in NONCONTENT_ROLES}
     for unit in units:
+        if unit in excluded:
+            continue
         text = texts[unit]
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         found = False
@@ -188,9 +254,14 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                 section = SECTION.match(line)
                 if not chapter and not section:
                     continue
+                if not chapter and table_row(line):
+                    continue
                 found = True
                 headings += 1
                 code, name = (chapter or section).groups()
+                continuation = heading_continuation(lines, line_index) if name.strip() else ""
+                if continuation:
+                    name, line = f"{name} {continuation}", f"{line} {continuation}"
                 if chapter and not name.strip():
                     following = lines[line_index + 1] if line_index + 1 < len(lines) else ""
                     name = following if 2 <= len(following) <= 190 and not CHAPTER.match(following) and not SECTION.match(following) else line
@@ -228,10 +299,16 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                     active.append(cursor)
                     records[cursor]["source_units"].add(unit)
                     cursor = records[cursor]["parent_id"]
+        # Agenda pages may name headings, but they never extend a topic or create one on their own.
+        if roles[unit] == "AGENDA" and not found:
+            continue
         if not found and not active:
             candidates = [line for line in lines if len(line) >= 4 and any(char.isalpha() for char in line)]
+            # A page with no readable text is "unknown", not a topic named after the file.
+            if not candidates:
+                continue
             evidence = next((line for line in candidates if line_frequency[line.casefold()] <= max(1, len(units) // 2)),
-                            candidates[0] if candidates else title)
+                            candidates[0])
             root = add(title, None, unit, "INFERRED", evidence, "document-root")
             name = topic_name(evidence)[:160]
             node = add(name, root, unit, "INFERRED", evidence,
@@ -242,7 +319,9 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
             records[node]["source_units"].add(unit)
         if records.get(active[0] if active else "", {}).get("origin") == "INFERRED":
             active = []
-    expanded = expand_thin_scopes(records, meta, texts, units, unit_codes, unit_chapters)
+    if not records:
+        raise RagError("RAG_OUTLINE_UNAVAILABLE", 422)
+    expanded = expand_thin_scopes(records, meta, texts, units, unit_codes, unit_chapters, excluded)
     disambiguated = disambiguate_siblings(records)
     nodes = [OutlineNode(**{**record, "source_units": [SourceUnit(kind=kind, position=position)
              for kind, position in sorted(record["source_units"], key=lambda unit: (unit[1], unit[0]))]}) for record in records.values()]
@@ -261,8 +340,28 @@ FACT_RELATION = re.compile(
     r"là|gồm|chứa|dùng|giúp|cần|phải|khi|nếu|được|bằng|cho phép|sử dụng|bao gồm)\b", re.IGNORECASE)
 
 
+FUNCTIONAL_DEPENDENCY = re.compile(r"[\w\s,(){}]+(?:->|→|⟶)\s*[\w\s,(){}]+")
+RELATION_SCHEMA = re.compile(r"^[A-Za-z]\w*\s*\(\s*\w+(?:\s*,\s*\w+)+\s*\)$")
+ALGORITHM_STEP = re.compile(
+    r"^(?:\d+[.)]\s+)?(?:find|create|add|eliminate|remove|compute|choose|select|decompose|split|check|"
+    r"repeat|let|for each|if|input|output|tìm|tạo|thêm|loại|tính|chọn|tách|kiểm tra|với mỗi|nếu|đầu vào|đầu ra)\b",
+    re.IGNORECASE)
+MIN_STEP_WORDS = 6
+STOPWORDS = frozenset(
+    "the a an of and or to in on for with is are be by as at from that this these those into about how what why "
+    "explain describe identify define state list compare know understand apply use using given "
+    "và của là các những một cho với trong khi được để này đó giải thích mô tả xác định nêu so sánh biết hiểu áp dụng".split())
+EXCERPT_CHARS = 600
+
+def normalize_fact(text: str) -> str:
+    return " ".join(text.casefold().split())
+
 def substantive_facts(text: str) -> set[str]:
-    """Conservative local signals, not a claim of semantic sufficiency for generation."""
+    """Conservative local signals, not a claim of semantic sufficiency for generation.
+
+    Counts factual prose, delimited or aligned table rows, functional dependencies, relation
+    schemas and imperative algorithm steps. Bare numbered titles and TOC rows never count.
+    """
     facts: set[str] = set()
     lines: list[str] = []
     for raw in text.splitlines():
@@ -278,18 +377,97 @@ def substantive_facts(text: str) -> set[str]:
         if (not line or re.search(r"\.{3,}|…{2,}", line) or CHAPTER.match(line)
                 or re.fullmatch(r"[\d\W]+", line) or re.search(r"https?://|www\.", line)):
             continue
-        line = re.sub(r"^\s*(?:[-*•▪]+\s*|\d+(?:\.\d+)*[.)]?\s+)", "", line)
-        if "|" in line:
-            cells = [cell.strip() for cell in line.split("|") if cell.strip()]
-            if len(cells) >= 3 and sum(len(cell) >= 5 for cell in cells) >= 2 and len(line) >= 45:
-                facts.add(" ".join(line.casefold().split()))
+        if re.fullmatch(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?", line):
             continue
-        for statement in re.split(r"(?<=[.!?;])\s+(?=[A-ZÀ-Ỹ0-9])", line):
+        stripped = re.sub(r"^\s*(?:[-*•▪]+\s*|\d+(?:\.\d+)*[.)]?\s+)", "", line)
+        if FUNCTIONAL_DEPENDENCY.fullmatch(stripped) and len(stripped) >= 7:
+            facts.add(normalize_fact(stripped))
+            continue
+        if RELATION_SCHEMA.match(stripped):
+            facts.add(normalize_fact(stripped))
+            continue
+        if "|" in stripped:
+            cells = [cell.strip() for cell in stripped.split("|") if cell.strip()]
+            if len(cells) >= 3 and sum(len(cell) >= 5 for cell in cells) >= 2 and len(stripped) >= 45:
+                facts.add(normalize_fact(stripped))
+            continue
+        # Aligned record rows ("8172  Alex Rivers  01/02/2000 ...") carry data, not headings.
+        if table_row(line) and len(line) >= 25:
+            facts.add(normalize_fact(line))
+            continue
+        # Header rows of an aligned table (several snake_case columns) are labels, not facts.
+        if len(re.findall(r"\b\w+_\w+\b", stripped)) >= 3 and not FACT_RELATION.search(stripped):
+            continue
+        # Imperative algorithm steps need a numbered/bulleted marker and enough words to be a step.
+        if ALGORITHM_STEP.match(stripped) and stripped != line and len(stripped.split()) >= MIN_STEP_WORDS \
+                and re.match(r"^\s*(?:[-*•▪]+|\d+[.)])\s+", line):
+            facts.add(normalize_fact(stripped))
+            continue
+        if re.match(r"^(?:input|output|đầu vào|đầu ra)\s*:", stripped, re.IGNORECASE) and len(stripped.split()) >= MIN_STEP_WORDS:
+            facts.add(normalize_fact(stripped))
+            continue
+        for statement in re.split(r"(?<=[.!?;])\s+(?=[A-ZÀ-Ỹ0-9])", stripped):
             words = re.findall(r"\w+", statement)
             if len(statement) >= 45 and len(words) >= 8 and FACT_RELATION.search(statement):
-                facts.add(" ".join(statement.casefold().split()))
+                facts.add(normalize_fact(statement))
     return facts
 
+def topic_terms(*values: str | None) -> set[str]:
+    """Distinctive lower-case word stems from a title/objective; accents and stopwords removed."""
+    terms: set[str] = set()
+    for value in values:
+        for word in re.findall(r"[^\W\d_]{4,}", unicodedata.normalize("NFKC", value or "").casefold()):
+            if word not in STOPWORDS:
+                terms.add(word[:6])
+    return terms
+
+ENGLISH_MARKERS = frozenset("the and of to in for with is are explain describe identify define compare when that".split())
+
+def english_like(text: str, minimum: int) -> bool:
+    """True when the text contains at least `minimum` common English function words."""
+    return sum(1 for word in re.findall(r"[a-z]+", text.casefold()) if word in ENGLISH_MARKERS) >= minimum
+
+def objective_mismatch(title: str | None, objective: str | None, text: str) -> bool:
+    """Flag only a clear mismatch: the objective names distinctive terms and none occur in the source.
+
+    Stems keep related forms together ("normalization"/"normalize"). A title or objective in another
+    language than the source is never treated as a mismatch, because no translation is attempted.
+    """
+    terms = topic_terms(title, objective)
+    if len(terms) < 2:
+        return False
+    # Judge only when both sides are recognisably the same language; unaccented Vietnamese is not.
+    lowered = unicodedata.normalize("NFKC", text).casefold()
+    source_terms = topic_terms(lowered)
+    if not source_terms:
+        return False
+    objective_text = " ".join(filter(None, (title, objective)))
+    accented = [any(ord(char) > 0x24F for char in value if char.isalpha()) for value in (objective_text, lowered)]
+    if accented[0] != accented[1]:
+        return False
+    if not accented[0] and not (english_like(objective_text, 1) and english_like(lowered, 2)):
+        return False
+    if terms & source_terms:
+        return False
+    return not any(term in lowered for term in terms)
+
+def select_excerpt(texts: dict[tuple[str, int], str], units: set[tuple[str, int]],
+                   terms: set[str]) -> str:
+    """Bounded excerpt taken verbatim from the best-matching scoped unit (first unit on a tie)."""
+    best, score = "", -1
+    for unit in sorted(units, key=lambda value: (value[1], value[0])):
+        text = texts[unit].strip()
+        if not text:
+            continue
+        lowered = text.casefold()
+        value = sum(1 for term in terms if term in lowered)
+        if value > score:
+            best, score = text, value
+    if len(best) <= EXCERPT_CHARS:
+        return best
+    cut = best[:EXCERPT_CHARS]
+    last = max(cut.rfind("\n"), cut.rfind(". "))
+    return cut[:last] if last >= EXCERPT_CHARS // 2 else cut
 
 def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[int] | None = None,
                    ocr_pages: list | None = None) -> list[dict]:
@@ -311,20 +489,25 @@ def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[in
             needed_facts, needed_chars = max(2, needed_facts), max(200, needed_chars)
         incomplete = any(position in tracked and pages.get(position) not in {"COMPLETED", "NO_TEXT"}
                          for _, position in units)
+        scoped_text = "\n".join(texts[unit] for unit in sorted(found, key=lambda value: (value[1], value[0])))
+        title, objective = getattr(item, "knowledge_title", None), getattr(item, "objective", None)
         if incomplete:
-            status = "OCR_INCOMPLETE"
+            status, reason = "OCR_INCOMPLETE", "OCR_NOT_FINISHED"
         elif len(found) != len(units):
-            status = "SOURCE_MISSING"
+            status, reason = "SOURCE_MISSING", "SELECTED_UNIT_ABSENT"
         elif chars < NO_TEXT_BODY_CHARS and not facts:
-            status = "NO_TEXT"
+            status, reason = "NO_TEXT", "NO_READABLE_TEXT"
         elif not facts:
-            status = "TITLE_ONLY"
+            status, reason = "TITLE_ONLY", "HEADINGS_OR_AGENDA_ONLY"
         elif substantive < 100:
-            status = "THIN_TEXT"
+            status, reason = "THIN_TEXT", "TOO_FEW_FACT_CHARS"
         elif len(facts) < needed_facts or substantive < needed_chars:
-            status = "INSUFFICIENT_DEPTH"
+            status, reason = "INSUFFICIENT_DEPTH", "FEWER_FACTS_THAN_LEVEL_NEEDS"
+        elif objective_mismatch(title, objective, scoped_text):
+            status, reason = "OBJECTIVE_MISMATCH", "OBJECTIVE_TOPIC_NOT_FOUND"
         else:
-            status = "OK"
+            status, reason = "OK", "SUFFICIENT_LOCAL_EVIDENCE"
         results.append({"id": item.id, "status": status, "body_chars": chars, "unit_count": len(found),
-                        "substantive_chars": substantive, "fact_count": len(facts)})
+                        "substantive_chars": substantive, "fact_count": len(facts), "reason": reason,
+                        "excerpt": select_excerpt(texts, found, topic_terms(title, objective)) if found else ""})
     return results

@@ -150,8 +150,10 @@ class DocumentParser:
             acquired = True
             if self._closing:
                 raise ExtractionError("DOCUMENT_CAPACITY_REACHED", 503)
+            deadline = time.monotonic() + self.timeout_seconds
             return await asyncio.wait_for(
-                self._extract(stream, source_type, include_notes, cleanup, ocr_mode, ocr_positions), self.timeout_seconds,
+                self._extract(stream, source_type, include_notes, cleanup, ocr_mode, ocr_positions,
+                              deadline=deadline), self.timeout_seconds,
             )
         except TimeoutError:
             raise ExtractionError("DOCUMENT_TIMEOUT", 504) from None
@@ -170,6 +172,7 @@ class DocumentParser:
     async def _extract(
         self, stream: AsyncIterator[bytes], source_type: str, include_notes: bool,
         cleanup: list[asyncio.Task[None]], ocr_mode: str = "off", ocr_positions: tuple[int, ...] = (),
+        *, deadline: float,
     ) -> ExtractionResult:
         folder = tempfile.TemporaryDirectory(prefix="testhub-document-")
         try:
@@ -189,7 +192,6 @@ class DocumentParser:
                 *((",".join(map(str, self.ocr_render)), ",".join(map(str, ocr_positions)))
                   if ocr_mode == "targeted" and self.ocr and self.ocr_render else ()),
             )
-            started = time.monotonic()
             options = {
                 "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                 "cwd": str(Path(__file__).resolve().parents[2]),
@@ -249,8 +251,15 @@ class DocumentParser:
                                   for position in ocr_positions})
                     result.quality.ocr_pages = [pages[position] for position in sorted(pages)]
                 elif (ocr_dir / OCR_MANIFEST).is_file():
-                    remaining = self.timeout_seconds - (time.monotonic() - started) - 3
-                    result = await self.ocr.enrich(result, ocr_dir, min(self.ocr_budget_seconds, remaining))
+                    budget = min(self.ocr_budget_seconds, deadline - time.monotonic() - 3)
+                    if budget > 0:
+                        result = await self.ocr.enrich(result, ocr_dir, budget)
+                    else:
+                        result.quality.ocr_pages = [
+                            OcrPage(position=page.position, status="BUDGET_EXHAUSTED", reason="TIME_BUDGET")
+                            if page.status == "PENDING" and page.position in ocr_positions else page
+                            for page in result.quality.ocr_pages
+                        ]
             return result
         finally:
             if not cleanup:

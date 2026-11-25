@@ -74,7 +74,12 @@ def blueprint_json(slots: list[QuestionSlot]) -> str:
 
 
 def build_prompt(request: GenerateRequest) -> str:
-    """Frame the supplied passage as data and request choice questions as JSON."""
+    """Request text-generation.v1 drafts with advisory cognitive tasks.
+
+    Unlike grounded generation, this legacy contract has no evidence-refusal
+    outcome. It does not enforce the grounded no-downgrade guarantee; do not add
+    unsupported_slots instructions until its provider/parser contract supports them.
+    """
     slots = request.slots()
     context = json.dumps(
         {"topic": request.topic, "source_text": request.text}, ensure_ascii=False

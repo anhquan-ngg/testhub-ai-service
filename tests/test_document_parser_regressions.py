@@ -2,7 +2,10 @@
 
 import asyncio
 import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import struct
 import threading
 import zipfile
@@ -106,11 +109,11 @@ def test_partial_accepts_valid_disjoint_quality():
                                ocr_suspected_units=[2], blank_units=[3])).unit_count == 3
 
 
-def pptx_with_background(*, inherited=False, text=""):
+def pptx_with_background(*, inherited=False, text="", image_size=(2, 2)):
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     image = io.BytesIO()
-    Image.new("RGB", (2, 2), "white").save(image, "PNG")
+    Image.new("RGB", image_size, "white").save(image, "PNG")
     image.seek(0)
     owner = (slide.slide_layout.slide_master if inherited == "master"
              else slide.slide_layout if inherited else slide)
@@ -142,13 +145,13 @@ def test_pptx_background_images_are_ocr_candidates(tmp_path, inherited, text):
     assert result.quality.blank_units == []
 
 
-def pptx_with_theme_background(*, inherited=False, index=1001):
+def pptx_with_theme_background(*, inherited=False, index=1001, image_size=(2, 2)):
     from lxml import etree
     from pptx.opc.constants import RELATIONSHIP_TYPE as RT
     from pptx.oxml import parse_xml
     from pptx.oxml.ns import qn
 
-    presentation = Presentation(io.BytesIO(pptx_with_background(inherited=inherited)))
+    presentation = Presentation(io.BytesIO(pptx_with_background(inherited=inherited, image_size=image_size)))
     slide = presentation.slides[0]
     owner = (slide.slide_layout.slide_master if inherited == "master"
              else slide.slide_layout if inherited else slide)
@@ -350,6 +353,162 @@ def test_short_document_with_one_substantial_page_can_be_partial(tmp_path):
     assert result.status == "PARTIAL"
     assert result.quality.ocr_suspected_units == [1]
 
+
+@pytest.mark.parametrize("inherited", [False, True, "master"])
+@pytest.mark.parametrize("theme_index", [None, 1, 1001, 1003])
+def test_targeted_pptx_renders_effective_background_and_pictures(tmp_path, inherited, theme_index):
+    from pptx.oxml.ns import qn
+    from app.services.document_parser_worker import OCR_MANIFEST, OcrRender
+
+    data = (pptx_with_background(inherited=inherited, image_size=(128, 128))
+            if theme_index is None else pptx_with_theme_background(
+                inherited=inherited, index=theme_index, image_size=(128, 128)))
+    presentation = Presentation(io.BytesIO(data))
+    slide = presentation.slides[0]
+    owner = (slide.slide_layout.slide_master if inherited == "master"
+             else slide.slide_layout if inherited else slide)
+    bg = owner._element.cSld.bg
+    assert bg is not None
+    if theme_index is None:
+        blip = bg.bgPr.xpath("./a:blipFill/a:blip")[0]
+        assert owner.part.related_part(blip.get(qn("r:embed"))).content_type == "image/png"
+    else:
+        assert bg.bgPr is None and int(bg.bgRef.get("idx")) == theme_index
+    picture = io.BytesIO()
+    Image.new("RGB", (128, 128), "red").save(picture, "PNG")
+    picture.seek(0)
+    shapes = slide.shapes.add_group_shape().shapes if inherited == "master" else slide.shapes
+    shapes.add_picture(picture, 0, 0)
+    source = tmp_path / "targeted.pptx"
+    presentation.save(source)
+    # Round-trip the real package, rather than testing synthetic shape mocks.
+    with zipfile.ZipFile(source) as package:
+        owner_name = ("ppt/slideMasters/slideMaster1.xml" if inherited == "master"
+                      else "ppt/slideLayouts/slideLayout7.xml" if inherited
+                      else "ppt/slides/slide1.xml")
+        assert b"<p:bg" in package.read(owner_name)
+    directory = tmp_path / "rendered"
+    result = extract(source, "PPTX", False, OcrRender(directory, 5, 144, 100000, (1,)))
+    manifest = json.loads((directory / OCR_MANIFEST).read_text())
+    row, = manifest["pages"]
+    pixels = {Image.open(directory / name).getpixel((0, 0)) for name in row["images"]}
+    assert pixels == {(255, 255, 255), (255, 0, 0)}
+    assert row.get("dropped_image_count", 0) == 0
+    assert result.quality.ocr_pages[0].status == "PENDING"
+
+@pytest.mark.parametrize("theme", [False, True])
+@pytest.mark.parametrize("override", ["solid", "noFill", "zero_ref"])
+def test_targeted_pptx_does_not_render_overridden_background(tmp_path, theme, override):
+    from app.services.document_parser_worker import OCR_MANIFEST, OcrRender
+
+    data = (pptx_with_theme_background(inherited="master", image_size=(128, 128)) if theme
+            else pptx_with_background(inherited="master", image_size=(128, 128)))
+    presentation = Presentation(io.BytesIO(data))
+    slide = presentation.slides[0]
+    if override == "solid":
+        slide.background.fill.solid()
+    elif override == "noFill":
+        slide._element.cSld.get_or_add_bg().get_or_add_bgPr().append(OxmlElement("a:noFill"))
+    else:
+        reference = OxmlElement("p:bgRef")
+        reference.set("idx", "0")
+        slide._element.cSld.get_or_add_bg().append(reference)
+    source = tmp_path / "overridden.pptx"
+    presentation.save(source)
+    directory = tmp_path / "rendered"
+    result = extract(source, "PPTX", False, OcrRender(directory, 5, 144, 100000, (1,)))
+    assert not (directory / OCR_MANIFEST).exists()
+    assert result.quality.ocr_pages[0].status == "NO_TEXT"
+
+@pytest.mark.parametrize("background", [False, True])
+def test_targeted_pptx_manifest_reports_images_dropped_by_limit(tmp_path, background):
+    from app.services.document_parser_worker import OCR_MANIFEST, OCR_MAX_IMAGES_PER_SLIDE, OcrRender
+
+    presentation = Presentation(io.BytesIO(pptx_with_background(image_size=(128, 128)))) if background else Presentation()
+    slide = presentation.slides[0] if background else presentation.slides.add_slide(presentation.slide_layouts[6])
+    for index in range(OCR_MAX_IMAGES_PER_SLIDE + 2):
+        picture = io.BytesIO()
+        Image.new("RGB", (128 + index, 128 + index), (index, 0, 0)).save(picture, "PNG")
+        picture.seek(0)
+        slide.shapes.add_picture(picture, 0, 0)
+    icon = io.BytesIO()
+    Image.new("RGB", (2, 2), "black").save(icon, "PNG")
+    icon.seek(0)
+    slide.shapes.add_picture(icon, 0, 0)
+    source = tmp_path / "many-pictures.pptx"
+    presentation.save(source)
+    directory = tmp_path / "rendered"
+    extracted = extract(source, "PPTX", False, OcrRender(directory, 5, 144, 100000, (1,)))
+    row, = json.loads((directory / OCR_MANIFEST).read_text())["pages"]
+    assert len(row["images"]) == OCR_MAX_IMAGES_PER_SLIDE
+    assert row["dropped_image_count"] == 2 + int(background)
+
+    from tests.test_ocr import FakeCache, service
+    transcribe = AsyncMock(side_effect=AssertionError("No provider calls allowed"))
+    cache = FakeCache()
+    ocr = service(SimpleNamespace(transcribe=transcribe), cache)
+    cache.stored.update({ocr._key((directory / name).read_bytes()): "Recovered image text"
+                         for name in row["images"]})
+    recovered = asyncio.run(ocr.enrich(extracted, directory, 20))
+    transcribe.assert_not_awaited()
+    page, = recovered.quality.ocr_pages
+    assert (page.status, page.reason) == ("FAILED", "RENDER_FAILED")
+    assert recovered.quality.ocr_suspected_units == [1]
+    assert any("Recovered image text" in span.text for span in recovered.spans)
+
+@pytest.mark.parametrize("upload,spawn,parse,expected", [
+    (0, 0, 0, 30), (20, 0, 0, 22), (10, 5, 5, 22), (40, 0, 0, 2),
+    (42, 0, 0, None), (43, 0, 0, None),
+])
+def test_ocr_budget_covers_upload_spawn_and_parse_without_paid_overrun(
+    tmp_path, monkeypatch, upload, spawn, parse, expected,
+):
+    from app.services import document_parser
+    from app.services.document_parser_worker import OCR_MANIFEST
+
+    clock = [100.0]
+    monkeypatch.setattr(document_parser, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    source = tmp_path / "scan.pdf"
+    source.write_bytes(mixed_pdf(["Body"]))
+    original = extract(source, "PDF", False)
+    ocr = SimpleNamespace(enrich=AsyncMock(return_value=original))
+
+    class Child:
+        returncode = 0
+
+        async def wait(self):
+            clock[0] += parse
+
+    async def create(*args, **kwargs):
+        clock[0] += spawn
+        output = Path(args[4])
+        output.write_text(original.model_dump_json(), encoding="utf-8")
+        directory = output.parent / "ocr"
+        directory.mkdir()
+        (directory / OCR_MANIFEST).write_text('{"pages":[{"position":1,"images":["scan.img"]}]}')
+        return Child()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+
+    async def stream():
+        clock[0] += upload
+        yield source.read_bytes()
+
+    async def run():
+        parser = DocumentParser(timeout_seconds=45, ocr=ocr, ocr_render=(5, 144, 100000), ocr_budget_seconds=30)
+        try:
+            return await parser.extract(stream(), "PDF", False, ocr_mode="targeted", ocr_positions=(1,))
+        finally:
+            await parser.aclose()
+
+    result = asyncio.run(run())
+    if expected is None:
+        ocr.enrich.assert_not_awaited()
+        page = next(page for page in result.quality.ocr_pages if page.position == 1)
+        assert (page.status, page.reason) == ("BUDGET_EXHAUSTED", "TIME_BUDGET")
+    else:
+        ocr.enrich.assert_awaited_once()
+        assert ocr.enrich.await_args.args[2] == expected
 
 class DelayedChild:
     def __init__(self):

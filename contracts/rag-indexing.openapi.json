@@ -1043,6 +1043,30 @@
             ],
             "title": "Question Format",
             "default": "KNOWLEDGE"
+          },
+          "knowledge_title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Title"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 400
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective"
           }
         },
         "additionalProperties": false,
@@ -1153,7 +1177,8 @@
               "TITLE_ONLY",
               "OCR_INCOMPLETE",
               "INSUFFICIENT_DEPTH",
-              "SOURCE_MISSING"
+              "SOURCE_MISSING",
+              "OBJECTIVE_MISMATCH"
             ],
             "title": "Status"
           },
@@ -1176,6 +1201,18 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Fact Count"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 60,
+            "title": "Reason",
+            "default": ""
+          },
+          "excerpt": {
+            "type": "string",
+            "maxLength": 600,
+            "title": "Excerpt",
+            "default": ""
           }
         },
         "additionalProperties": false,

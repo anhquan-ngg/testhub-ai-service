@@ -682,6 +682,105 @@ def test_indexing_cap_is_released_when_window_expires(monkeypatch):
             await p.aclose()
     assert run(go) == 16 and sum(fake.sleeps) >= 59
 
+@pytest.mark.parametrize("rpm,share,cap,batches", [
+    (10, 0.25, 2, [2] * 8),
+    (60, 0.5, 30, [16]),
+])
+def test_indexing_batches_respect_floor_share_without_changing_queries(monkeypatch, rpm, share, cap, batches):
+    fake = FakeTime()
+    sends = []
+    texts = docs(16)
+    values = {text: i + 1 for i, text in enumerate([*texts, "fresh", *docs(4, "query")])}
+
+    def response(req):
+        requests = json.loads(req.content)["requests"]
+        sends.append((fake.clock(), len(requests), requests[0]["taskType"]))
+        return httpx.Response(200, json={"embeddings": [
+            {"values": [float(values[item["content"]["parts"][0]["text"]]), 1.0] + [0.0] * 766}
+            for item in requests
+        ]})
+
+    calls = install(monkeypatch, [response] * 12)
+
+    async def go():
+        p = provider(fake, max_rpm=rpm, indexing_rpm_share=share,
+                     retry_budget_ms=600_000, daily_limit=1000)
+        try:
+            assert p.limiter.background_cap == cap
+            usage = EmbeddingUsage()
+            first = await p.embed(texts, "RETRIEVAL_DOCUMENT", usage=usage)
+            assert usage.upstream_started
+            assert [count for _, count, _ in sends] == batches
+            assert all(first[i][0] < first[i + 1][0] for i in range(15))
+            first[0][0] = 99.0
+            usage = EmbeddingUsage()
+            cached = await p.embed([texts[0], texts[0]], "RETRIEVAL_DOCUMENT", usage=usage)
+            assert not usage.upstream_started and cached[0][0] != 99.0
+            mixed = await p.embed([texts[3], "fresh", texts[3]], "RETRIEVAL_DOCUMENT")
+            assert mixed[0] == mixed[2] == first[3]
+            assert len(await p.embed(docs(4, "query"), "RETRIEVAL_QUERY")) == 4
+            assert p.stats["api_requests"] == len(batches) + 2
+            assert p.stats["api_items"] == p.daily.used == 21
+            assert (p.stats["calls"], p.stats["items"], p.stats["cache_hits"], p.stats["deduplicated"]) == (4, 25, 2, 2)
+        finally:
+            await p.aclose()
+
+    run(go)
+    assert len(calls) == len(batches) + 2
+    assert sends[-1][1:] == (4, "RETRIEVAL_QUERY")
+    for now, _, _ in sends:
+        window = [(count, task) for sent, count, task in sends if now - 60 < sent <= now]
+        assert sum(count for count, _ in window) <= rpm
+        assert sum(count for count, task in window if task == "RETRIEVAL_DOCUMENT") <= cap
+    assert sum(fake.sleeps) == (480 if cap == 2 else 0)
+
+
+@pytest.mark.parametrize("count,budget,sent,sleeps", [(3, 15_000, 2, []), (5, 60_000, 4, [60.0])])
+def test_split_indexing_stops_before_unsent_work_exceeds_wait_budget(monkeypatch, caplog, count, budget, sent, sleeps):
+    caplog.set_level("INFO", logger="app.services.embedding")
+    fake = FakeTime()
+    calls = install(monkeypatch, [])
+
+    async def go():
+        p = provider(fake, max_rpm=10, indexing_rpm_share=0.25, daily_limit=100,
+                     retry_budget_ms=budget)
+        usage = EmbeddingUsage()
+        try:
+            with pytest.raises(RagError, match="RAG_EMBEDDING_RATE_LIMITED") as error:
+                await p.embed(docs(count), "RETRIEVAL_DOCUMENT", usage=usage)
+            assert error.value.retryable and usage.upstream_started
+            assert (p.stats["api_requests"], p.stats["api_items"], p.daily.used) == (sent // 2, sent, sent)
+            assert (p.stats["failures"], p.stats["throttled"]) == (1, 1)
+            assert p.limiter._used == p.limiter._background_used == 2
+        finally:
+            await p.aclose()
+
+    run(go)
+    assert [len(call["requests"]) for call in calls] == [2] * (sent // 2)
+    assert fake.sleeps == sleeps and f"attempts={sent // 2} " in caplog.text
+
+
+def test_zero_floor_share_never_sends_indexing_but_allows_queries(monkeypatch):
+    fake = FakeTime()
+    calls = install(monkeypatch, [])
+
+    async def go():
+        p = provider(fake, max_rpm=1, indexing_rpm_share=0.5, daily_limit=100)
+        usage = EmbeddingUsage()
+        try:
+            assert p.limiter.background_cap == 0
+            with pytest.raises(RagError, match="RAG_EMBEDDING_RATE_LIMITED"):
+                await p.embed(["document"], "RETRIEVAL_DOCUMENT", usage=usage)
+            assert not usage.upstream_started
+            assert (p.stats["api_requests"], p.stats["api_items"], p.daily.used) == (0, 0, 0)
+            await p.embed(["query"], "RETRIEVAL_QUERY")
+        finally:
+            await p.aclose()
+
+    run(go)
+    assert len(calls) == 1 and fake.sleeps == []
+
+
 def test_full_share_disables_indexing_cap():
     limiter = RateLimiter(60, clock=lambda: 0.0, sleep=None, background_share=1.0)
     assert limiter.background_cap is None

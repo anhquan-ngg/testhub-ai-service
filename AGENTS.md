@@ -8,7 +8,8 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
 
 - Ordinary extraction uses `ocr_mode=off`; never silently spend on vision OCR. Only explicit owner-consented recovery uses `ocr_mode=targeted` with 1..30 distinct source positions from the saved plan.
 - Keep all detected `ocr_candidate_units` and per-page `ocr_pages` outcomes. Additional text belongs to `ocr_units`; a text-bearing page is not proof of complete extraction. Preserve source bytes/hash, original page numbers, and text-layer content.
-- Page statuses are `PENDING|COMPLETED|NO_TEXT|FAILED|BUDGET_EXHAUSTED|DISABLED`; `reason` is optional/nullable. Cache exact transcription only, never diagram inference. Cache failure on read prevents paid work; successful backend checkpoints survive cache-write failures.
+- Page statuses are `PENDING|COMPLETED|NO_TEXT|FAILED|BUDGET_EXHAUSTED|DISABLED`; `reason` is optional/nullable. Cache exact transcription only, never diagram inference. Cache failure on read prevents paid work, even with RAG disabled; successful backend checkpoints survive bounded cache-write failures. Count every HTTP attempt against the daily budget, not cache hits; share the concurrency semaphore and parser deadline across OCR calls.
+- Extract inherited background images using the same precedence as OCR candidate detection. Dropped valid images must keep the page incomplete (`FAILED/RENDER_FAILED`), even when processed images yield usable text. Deduplicate only exact whole lines; preserve meaningful operators.
 - Recovery creates a new backend version with durable checkpoints and bounded deliveries. Never revive old failed question batches. No automatic unlimited provider/daily/time-budget retries; only PAGE_LIMIT continues the next bounded delivery.
 - Evidence precheck is local/no-paid, type/cognition-aware, deduplicates facts and rejects unresolved selected OCR, missing units, heading-only sources and inadequate depth. All non-OK results block backend approval; checker failure must fail closed. It is a conservative heuristic, not proof of semantic sufficiency.
 - Synchronize both exported OpenAPI contracts and BE/FE schemas when changing these fields. Offline tests must not invoke providers, mutate live data, or apply migrations.
@@ -35,6 +36,7 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
 
 ## Grounded evidence refusals
 
+- Legacy text-generation.v1 is an explicit exception to strict no-cognitive-downgrade/evidence-refusal handling: cognitive tasks are advisory. Do not add unsupported_slots instructions without coordinated text provider/parser/contract support.
 - Use RawGroundedGenerationOutcome only for internal provider output. Empty
   questions are an evidence refusal, not a successful public response; successful
   rag-generation.v1 still requires 1..20 questions. Text and embeddings do not change.

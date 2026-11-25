@@ -1,7 +1,17 @@
 """Adapter that gives the provider a TTL-bound view of the repository's durable query-vector cache."""
 
+from typing import Protocol
+
+
+class EmbeddingCacheRepository(Protocol):
+    """Cache operations shared by direct and selector-loop repository adapters."""
+
+    async def cache_get_many(self, keys: list[str], ttl_days: int) -> dict[str, list[float]]: ...
+    async def cache_put_many(self, items: dict[str, list[float]]) -> None: ...
+
+
 class RepositoryEmbeddingCache:
-    def __init__(self, repository, ttl_days: int) -> None:
+    def __init__(self, repository: EmbeddingCacheRepository, ttl_days: int) -> None:
         self.repository = repository
         self.ttl_days = ttl_days
 
