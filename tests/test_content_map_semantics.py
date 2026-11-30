@@ -82,6 +82,32 @@ def test_thin_topic_never_borrows_objectives_or_references():
     assert [u.position for u in result.nodes[0].source_units] == [1]
 
 
+@pytest.mark.parametrize("agenda_position", [1, 3], ids=["backward", "forward"])
+def test_thin_topic_cannot_borrow_headingless_agenda(agenda_position):
+    result = content_map(uuid4(), "Course", pages_chunks({
+        2: "1. Normalization",
+        agenda_position: "Agenda\n" + PROSE,
+    }))
+    assert [u.position for u in result.nodes[0].source_units] == [2]
+    assert {u.position for u in result.source_units} == {2, agenda_position}
+    assert "TOC_SCOPE_EXPANDED" not in result.warnings
+
+
+@pytest.mark.parametrize("label,title", [
+    ("References", "References in databases"),
+    ("Summary", "Summary statistics"),
+    ("Bibliography", "Bibliography management"),
+    ("T\u00f3m t\u1eaft", "T\u00f3m t\u1eaft v\u0103n b\u1ea3n"),
+])
+def test_standalone_labels_are_excluded_but_prefixed_topics_are_retained(label, title):
+    result = content_map(uuid4(), "Course", pages_chunks({
+        1: "1. " + title + "\n" + PROSE,
+        2: "2. " + label + ":\n" + PROSE,
+    }))
+    assert [node.name for node in result.nodes] == [title]
+    assert [u.position for u in result.nodes[0].source_units] == [1]
+
+
 def evidence(text, **kwargs):
     item = EvidenceCheckItem(id="frozen/row/3", source_units=[{"kind": "PAGE", "position": 1}], **kwargs)
     return check_evidence(pages_chunks({1: text}), [item])[0]
@@ -108,6 +134,31 @@ def test_evidence_mismatch_is_local_bounded_and_optional():
 def test_evidence_does_not_guess_mismatch_for_related_generic_or_cross_language_objectives(title, objective):
     assert evidence("1. Relational normalization\n" + PROSE,
                     knowledge_title=title, objective=objective)["status"] == "OK"
+
+
+@pytest.mark.parametrize("body,english_status", [
+    (PROSE, "OBJECTIVE_MISMATCH"),
+    ("| Dependency | Determinant | Dependent |\n"
+     "| Full key dependency | student_id, course | grade |\n"
+     "| Partial key dependency | student_id | student_name |\n"
+     "| Transitive dependency | advisor | department |", "OK"),
+], ids=["english", "unknown"])
+def test_accented_author_does_not_match_the_objective_language(body, english_status):
+    source = "Nguy\u1ec5n V\u0103n An\n" + body
+    unrelated_vietnamese = evidence(source, knowledge_title="\u0110\u1ecbnh tuy\u1ebfn m\u1ea1ng",
+                                    objective="Gi\u1ea3i th\u00edch c\u00e1ch chuy\u1ec3n ti\u1ebfp g\u00f3i tin")
+    unrelated_english = evidence(source, knowledge_title="Network routing",
+                                  objective="Explain packet forwarding and network routing")
+    assert unrelated_vietnamese["status"] == "OK"
+    assert unrelated_english["status"] == english_status
+
+
+def test_same_language_vietnamese_can_still_flag_a_clear_mismatch():
+    source = ("Chu\u1ea9n h\u00f3a quan h\u1ec7 gi\u00fap lo\u1ea1i b\u1ecf d\u1eef li\u1ec7u d\u01b0 th\u1eeba trong c\u01a1 s\u1edf d\u1eef li\u1ec7u.\n"
+              "Kh\u00f3a \u1ee9ng vi\u00ean l\u00e0 t\u1eadp thu\u1ed9c t\u00ednh t\u1ed1i thi\u1ec3u \u0111\u1ec3 x\u00e1c \u0111\u1ecbnh duy nh\u1ea5t m\u1ed7i b\u1ea3n ghi.")
+    result = evidence(source, knowledge_title="\u0110\u1ecbnh tuy\u1ebfn m\u1ea1ng",
+                      objective="Gi\u1ea3i th\u00edch c\u00e1ch chuy\u1ec3n ti\u1ebfp g\u00f3i tin")
+    assert result["status"] == "OBJECTIVE_MISMATCH"
 
 
 def test_ocr_and_missing_sources_take_precedence_over_objective_mismatch():

@@ -56,9 +56,9 @@ NUMBER_PREFIX = re.compile(r"^\s*(?:\d+(?:\.\d+)*[.)]?|[IVXivx]+[.)])\s+")
 PAGE_ROLES = (
     ("OBJECTIVES", re.compile(r"^(?:learning\s+)?objectives?\b|^mục\s+tiêu\b", re.IGNORECASE)),
     ("AGENDA", re.compile(r"^(?:outline|agenda|contents?|table\s+of\s+contents)\b|^mục\s+lục\b", re.IGNORECASE)),
-    ("SUMMARY", re.compile(r"^(?:summary|remarks?|conclusions?|recap|key\s+takeaways?)\b|^(?:tổng\s+kết|tóm\s+tắt|kết\s+luận)\b",
+    ("SUMMARY", re.compile(r"summary|remarks?|conclusions?|recap|key\s+takeaways?|tổng\s+kết|tóm\s+tắt|kết\s+luận",
                            re.IGNORECASE)),
-    ("REFERENCES", re.compile(r"^(?:references?|bibliography|further\s+reading)\b|^tài\s+liệu\s+tham\s+khảo\b", re.IGNORECASE)),
+    ("REFERENCES", re.compile(r"references?|bibliography|further\s+reading|tài\s+liệu\s+tham\s+khảo", re.IGNORECASE)),
     ("CLOSING", re.compile(r"^(?:thank\s+you|thanks|q\s*&\s*a|questions\s*\??)(?:\W|$)|^cảm\s+ơn\b", re.IGNORECASE)),
 )
 # Pages that never own a knowledge topic and are never borrowed as evidence for one.
@@ -70,7 +70,14 @@ def page_role(text: str) -> str:
     title = NUMBER_PREFIX.sub("", first, count=1).strip()
     if not title or len(title) > 40:
         return "CONTENT"
-    return next((role for role, pattern in PAGE_ROLES if pattern.match(title)), "CONTENT")
+    label = title.rstrip(".:\uff1a").rstrip()
+    for role, pattern in PAGE_ROLES:
+        if role in {"SUMMARY", "REFERENCES"}:
+            if pattern.fullmatch(label):
+                return role
+        elif pattern.match(title):
+            return role
+    return "CONTENT"
 
 def table_row(line: str) -> bool:
     """Detect a data row that starts with a bare number (ID/code), never a dotted section number.
@@ -301,6 +308,7 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                     cursor = records[cursor]["parent_id"]
         # Agenda pages may name headings, but they never extend a topic or create one on their own.
         if roles[unit] == "AGENDA" and not found:
+            excluded.add(unit)
             continue
         if not found and not active:
             candidates = [line for line in lines if len(line) >= 4 and any(char.isalpha() for char in line)]
@@ -422,10 +430,18 @@ def topic_terms(*values: str | None) -> set[str]:
     return terms
 
 ENGLISH_MARKERS = frozenset("the and of to in for with is are explain describe identify define compare when that".split())
+VIETNAMESE_MARKERS = frozenset("và của là các những một với trong khi được để này đó không có như từ".split())
+VIETNAMESE_OBJECTIVE = re.compile(r"\b(?:giải thích|mô tả|xác định|so sánh|phân tích|áp dụng|trình bày)\b")
 
-def english_like(text: str, minimum: int) -> bool:
-    """True when the text contains at least `minimum` common English function words."""
-    return sum(1 for word in re.findall(r"[a-z]+", text.casefold()) if word in ENGLISH_MARKERS) >= minimum
+def _evidence_language(text: str, *, is_objective: bool) -> str | None:
+    # Language-specific words or phrases provide a stronger signal than accents in names.
+    words = set(re.findall(r"[^\W\d_]+", text))
+    english = len(words & ENGLISH_MARKERS) >= (1 if is_objective else 2)
+    vietnamese = len(words & VIETNAMESE_MARKERS) >= 2 or (
+        is_objective and VIETNAMESE_OBJECTIVE.search(text) is not None)
+    if english == vietnamese:
+        return None
+    return "en" if english else "vi"
 
 def objective_mismatch(title: str | None, objective: str | None, text: str) -> bool:
     """Flag only a clear mismatch: the objective names distinctive terms and none occur in the source.
@@ -436,18 +452,13 @@ def objective_mismatch(title: str | None, objective: str | None, text: str) -> b
     terms = topic_terms(title, objective)
     if len(terms) < 2:
         return False
-    # Judge only when both sides are recognisably the same language; unaccented Vietnamese is not.
     lowered = unicodedata.normalize("NFKC", text).casefold()
     source_terms = topic_terms(lowered)
-    if not source_terms:
+    if not source_terms or terms & source_terms:
         return False
-    objective_text = " ".join(filter(None, (title, objective)))
-    accented = [any(ord(char) > 0x24F for char in value if char.isalpha()) for value in (objective_text, lowered)]
-    if accented[0] != accented[1]:
-        return False
-    if not accented[0] and not (english_like(objective_text, 1) and english_like(lowered, 2)):
-        return False
-    if terms & source_terms:
+    objective_text = unicodedata.normalize("NFKC", " ".join(filter(None, (title, objective)))).casefold()
+    language = _evidence_language(objective_text, is_objective=True)
+    if language is None or language != _evidence_language(lowered, is_objective=False):
         return False
     return not any(term in lowered for term in terms)
 

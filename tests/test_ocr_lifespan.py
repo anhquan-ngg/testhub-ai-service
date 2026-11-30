@@ -1,6 +1,7 @@
 """Offline lifecycle checks for OCR's storage independent of RAG."""
 
 import asyncio
+import time
 import json
 from unittest.mock import AsyncMock, Mock
 
@@ -49,7 +50,7 @@ def test_ocr_cache_lifespan_without_rag(tmp_path, monkeypatch, platform, cache_e
     async def go():
         async with app.router.lifespan_context(app):
             assert app.state.rag is None
-            return await app.state.document_parser.ocr.enrich(pdf_result(), tmp_path, 20)
+            return await app.state.document_parser.ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20)
 
     result = asyncio.run(go())
     if cache_enabled and storage in {"failed", "missing"}:

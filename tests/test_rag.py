@@ -277,10 +277,20 @@ def test_lease_refund_sql_is_single_decrement_and_token_fenced(refund):
             assert args[0] == int(refund) and args[1] == req.index_id
         assert db.execute.await_args_list[-2].args[1][2] == token
         assert db.execute.await_args_list[-1].args[1][2] != token
-        # A lost/expired lease cannot save or refund, even with the refund flag.
-        db.execute.reset_mock()
-        cursor.fetchone.side_effect = [None]
-        with pytest.raises(RagError, match="RAG_LEASE_LOST"):
-            await repo.save(req, token, [], refund_attempt=True)
-        assert db.execute.await_count == 1
+        # Intermediate writes advance counts without releasing the lease or publishing READY.
+        cursor.fetchone.side_effect = [{"lease": 1}, {"n": 1}]
+        await repo.save(req, token, [(uuid4(), [1.] * 768)], keep_lease=True)
+        partial_query, partial_args = db.execute.await_args.args
+        assert "completed_chunks=%s" in partial_query and "WHERE id=%s AND lease_token=%s" in partial_query
+        assert all(term not in partial_query for term in ("status=", "lease_token=NULL", "attempt_count="))
+        assert partial_args == (1, req.index_id, token)
+        # A lost/expired lease cannot checkpoint or finalize.
+        for keep_lease in (False, True):
+            db.execute.reset_mock()
+            writer.executemany.reset_mock()
+            cursor.fetchone.side_effect = [None]
+            with pytest.raises(RagError, match="RAG_LEASE_LOST"):
+                await repo.save(req, token, [], keep_lease=keep_lease)
+            assert db.execute.await_count == 1
+            writer.executemany.assert_not_awaited()
     asyncio.run(run())

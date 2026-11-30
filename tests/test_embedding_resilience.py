@@ -510,6 +510,115 @@ def test_exhausted_sent_call_never_becomes_refundable(monkeypatch, response):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("cache_size,status,error_code", [
+    (0, 503, "RAG_EMBEDDING_UNAVAILABLE"),
+    (1, 429, "RAG_EMBEDDING_RATE_LIMITED"),
+])
+def test_index_step_replays_only_uncheckpointed_chunks_after_later_provider_failure(
+    monkeypatch, cache_size, status, error_code,
+):
+    from tests.test_rag import command
+
+    fake = FakeTime()
+    repo, req = AsyncMock(), command()
+    texts = ["first", "second", "first", "third"]
+    chunks = [{"id": uuid4(), "text": text} for text in texts]
+    saved = {}
+    vectors = {text: [float(i), 1.] + [0.] * 766 for i, text in enumerate(dict.fromkeys(texts), 1)}
+    row = {"id": req.index_id, "profile_id": req.profile_id, "chunk_count": len(chunks)}
+
+    def progress():
+        return {**row, "status": "READY" if len(saved) == len(chunks) else "BUILDING",
+                "completed_chunks": len(saved)}
+
+    async def claim(request, token, **kwargs):
+        return progress(), [chunk for chunk in chunks if chunk["id"] not in saved]
+
+    async def save(request, token, items, **kwargs):
+        assert token == repo.claim.await_args.args[1]
+        saved.update(items)
+        return progress()
+
+    def success(request):
+        entries = json.loads(request.content)["requests"]
+        return httpx.Response(200, json={"embeddings": [
+            {"values": vectors[entry["content"]["parts"][0]["text"]]} for entry in entries
+        ]})
+
+    def fail_after_checkpoint(request):
+        assert list(saved) == [chunk["id"] for chunk in chunks[:3]]
+        assert repo.save.await_args.kwargs == {"keep_lease": True}
+        repo.release.assert_not_awaited()
+        return httpx.Response(status, json={"error": {"code": status}})
+
+    repo.claim.side_effect, repo.save.side_effect = claim, save
+    calls = install(monkeypatch, [success, fail_after_checkpoint, success])
+
+    async def go():
+        settings = dict(max_rpm=10, indexing_rpm_share=0.25, cache_size=cache_size,
+                        retry_budget_ms=60_000, max_attempts=1)
+        p = provider(fake, **settings)
+        try:
+            with pytest.raises(RagError, match=error_code) as error:
+                await RagService(repo, p).run("step", req)
+            assert error.value.retryable
+            assert repo.release.await_args.kwargs == {}
+        finally:
+            await p.aclose()
+
+        # Replay with a fresh provider process, not its L1/L2 cache.
+        p = provider(fake, **settings)
+        try:
+            result = await RagService(repo, p).run("step", req)
+            assert (result.status, result.completed_chunks) == ("READY", len(chunks))
+            assert [saved[chunk["id"]][0] for chunk in chunks] == pytest.approx(
+                [vectors[text][0] / (vectors[text][0] ** 2 + 1) ** .5 for text in texts]
+            )
+        finally:
+            await p.aclose()
+
+    run(go)
+    assert [[entry["content"]["parts"][0]["text"] for entry in call["requests"]] for call in calls] == [
+        ["first", "second"], ["third"], ["third"],
+    ]
+
+
+def test_index_step_reports_checkpoint_when_remaining_work_is_throttled_before_send(monkeypatch):
+    from tests.test_rag import command
+
+    fake = FakeTime()
+    calls = install(monkeypatch, [])
+
+    async def go():
+        p = provider(fake, max_rpm=10, indexing_rpm_share=0.25, cache_size=0)
+        repo, req = AsyncMock(), command()
+        chunks = [{"id": uuid4(), "text": text} for text in docs(5)]
+        row = {"id": req.index_id, "profile_id": req.profile_id, "chunk_count": len(chunks),
+               "status": "BUILDING", "completed_chunks": 0}
+        repo.claim.return_value = (row, chunks)
+        repo.save.return_value = {**row, "completed_chunks": 2}
+        service = RagService(repo, p)
+        try:
+            result = await service.run("step", req)
+            assert (result.status, result.completed_chunks) == ("BUILDING", 2)
+            assert repo.claim.await_args.kwargs == {"attempt_batch_size": 2}
+            repo.save.assert_awaited_once()
+            assert [chunk_id for chunk_id, _ in repo.save.await_args.args[2]] == [c["id"] for c in chunks[:2]]
+            assert repo.release.await_args.kwargs == {}
+
+            # The same exhausted minute window still rejects a delivery that made no progress.
+            repo.claim.return_value = ({**row, "completed_chunks": 2}, chunks[2:])
+            with pytest.raises(RagError, match="RAG_EMBEDDING_RATE_LIMITED"):
+                await service.run("step", req)
+            assert repo.release.await_args.kwargs == {"refund_attempt": True}
+        finally:
+            await p.aclose()
+
+    run(go)
+    assert [len(call["requests"]) for call in calls] == [2]
+    assert fake.sleeps == []
+
+
 def test_index_step_refunds_only_proven_unsent_work_and_cached_success(monkeypatch):
     from tests.test_rag import command
     fake = FakeTime(); calls = install(monkeypatch, [])

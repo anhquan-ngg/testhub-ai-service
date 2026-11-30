@@ -87,7 +87,7 @@ class VectorRepository:
                       c.start_offset, c.end_offset, c.text, c.text_sha256) for c in chunks])
             return await self._scoped(db, request)
 
-    async def claim(self, command: IndexCommand, token: UUID) -> tuple[dict, list[dict]]:
+    async def claim(self, command: IndexCommand, token: UUID, *, attempt_batch_size: int = BATCH_SIZE) -> tuple[dict, list[dict]]:
         """Reserve one invocation conservatively; refund only token-fenced proven-unsent work."""
         async with self.pool.connection() as db:
             row = await self._scoped(db, command, lock=True)
@@ -97,7 +97,8 @@ class VectorRepository:
             busy = await (await db.execute("SELECT 1 FROM rag.document_indexes WHERE id=%s AND lease_expires_at>clock_timestamp()", (command.index_id,))).fetchone()
             if busy:
                 raise RagError("RAG_INDEX_BUSY", 503, True)
-            if row["attempt_count"] >= 3 * ((row["chunk_count"] + BATCH_SIZE - 1)//BATCH_SIZE):
+            # Successful partial sends can require more deliveries at low indexing RPM caps.
+            if row["attempt_count"] >= 3 * ((row["chunk_count"] + attempt_batch_size - 1) // attempt_batch_size):
                 raise RagError("RAG_RETRY_EXHAUSTED", 409)
             await db.execute("""UPDATE rag.document_indexes SET lease_token=%s,
                 lease_expires_at=clock_timestamp()+interval '50 seconds',attempt_count=attempt_count+1
@@ -106,8 +107,11 @@ class VectorRepository:
                 AND embedding IS NULL ORDER BY ordinal LIMIT %s""", (command.index_id, BATCH_SIZE))).fetchall()
             return row, chunks
 
-    async def save(self, command: IndexCommand, token: UUID, vectors: list[tuple[UUID,list[float]]], *, refund_attempt: bool = False) -> dict:
-        """Commit checked vectors and READY atomically under the current lease."""
+    async def save(
+        self, command: IndexCommand, token: UUID, vectors: list[tuple[UUID, list[float]]], *,
+        refund_attempt: bool = False, keep_lease: bool = False,
+    ) -> dict:
+        """Commit checked vectors under the current lease; only final saves publish READY."""
         async with self.pool.connection() as db:
             await self._scoped(db, command, lock=True)
             lease = await (await db.execute("""SELECT 1 FROM rag.document_indexes WHERE id=%s
@@ -118,11 +122,16 @@ class VectorRepository:
                 await cursor.executemany("UPDATE rag.chunks SET embedding=%s::public.vector WHERE id=%s AND index_id=%s AND embedding IS NULL",
                     [(json.dumps(vector, allow_nan=False), chunk_id, command.index_id) for chunk_id,vector in vectors])
             count = await (await db.execute("SELECT count(*) AS n FROM rag.chunks WHERE index_id=%s AND embedding IS NOT NULL", (command.index_id,))).fetchone()
-            await db.execute("""UPDATE rag.document_indexes SET completed_chunks=%s,
-                status=CASE WHEN chunk_count=%s THEN 'READY' ELSE 'BUILDING' END,
-                attempt_count=attempt_count-%s,
-                lease_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=%s AND lease_token=%s""",
-                (count["n"], count["n"], int(refund_attempt), command.index_id, token))
+            if keep_lease:
+                await db.execute("""UPDATE rag.document_indexes SET completed_chunks=%s,
+                    updated_at=clock_timestamp() WHERE id=%s AND lease_token=%s""",
+                    (count["n"], command.index_id, token))
+            else:
+                await db.execute("""UPDATE rag.document_indexes SET completed_chunks=%s,
+                    status=CASE WHEN chunk_count=%s THEN 'READY' ELSE 'BUILDING' END,
+                    attempt_count=attempt_count-%s,
+                    lease_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=%s AND lease_token=%s""",
+                    (count["n"], count["n"], int(refund_attempt), command.index_id, token))
             return await self._scoped(db, command)
 
     async def release(self, index_id: UUID, token: UUID, *, refund_attempt: bool = False) -> None:
