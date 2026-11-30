@@ -19,5 +19,9 @@ async def generate_questions(
     payload: GenerateRequest,
     generator: QuestionGenerator = Depends(get_generator),
 ) -> GenerateResponse:
-    """Return validated drafts without writing them to the question bank."""
+    """Return legacy text drafts without bank writes or grounded refusal guarantees.
+
+    Cognitive targets are advisory here; strict no-downgrade evidence refusals
+    belong to the grounded endpoints, whose contracts support unsupported slots.
+    """
     return await generator.generate(payload)

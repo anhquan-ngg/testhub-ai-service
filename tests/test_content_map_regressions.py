@@ -191,6 +191,28 @@ def test_title_only_slide_borrows_nearest_substantive_page():
     assert 1 in scope_of(result, "Giao diện quản trị")
     assert 1 in scope_of(result, "Mật khẩu yếu")
 
+@pytest.mark.parametrize("separate_chapter_title", [False, True])
+def test_title_only_scope_never_borrows_content_from_previous_chapter(separate_chapter_title):
+    """Backward expansion stops even when its own chapter title has no body."""
+    pages = {1: "Part I: Alpha\n" + LONG}
+    if separate_chapter_title:
+        pages.update({2: "Part II: Beta", 3: "1. Thin topic", 4: "2. Next topic"})
+    else:
+        pages.update({2: "Part II: Beta\n1. Thin topic", 3: "2. Next topic"})
+    result = content_map(uuid4(), "Doc", pages_chunks(pages))
+    assert 1 not in scope_of(result, "Thin topic")
+
+
+def test_title_only_scope_borrows_overview_with_its_only_chapter_heading():
+    """The chapter's overview remains eligible before stopping backward expansion."""
+    result = content_map(uuid4(), "Doc", pages_chunks({
+        1: "Part I: Alpha\n" + LONG,
+        2: "Part II: Beta\n" + LONG,
+        3: "1. Thin topic", 4: "2. Next topic",
+    }))
+    assert scope_of(result, "Thin topic") == {2, 3}
+
+
 def test_substantive_heading_is_not_expanded():
     chunks = pages_chunks({1: "1. Giới thiệu\n" + LONG, 2: "2. Kết luận\n" + LONG})
     result = content_map(uuid4(), "Doc", chunks)

@@ -10,7 +10,6 @@ import base64
 import hashlib
 import json
 import logging
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +60,7 @@ class OcrClient:
 
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._settings = settings
+        self._budget = OcrDailyBudget(settings.ocr_daily_page_limit)
         self._closed = False
         self._client = httpx.AsyncClient(
             base_url=settings.router_base_url.rstrip("/") + "/",
@@ -71,8 +71,8 @@ class OcrClient:
             transport=transport,
         )
 
-    async def transcribe(self, image: bytes) -> str:
-        """Return the faithful transcript of one image ('' when it has no text)."""
+    async def transcribe(self, image: bytes, *, budget: "OcrDailyBudget | None" = None) -> str:
+        """Return a faithful transcript, charging the daily budget for every HTTP attempt."""
         payload = {
             "model": self._settings.ocr_model,
             "messages": [{"role": "user", "content": [
@@ -87,6 +87,10 @@ class OcrClient:
         }
         attempts = self._settings.ocr_max_attempts
         for attempt in range(attempts):
+            active_budget = budget if budget is not None else self._budget
+            if not active_budget.try_acquire():
+                logger.warning("ocr_daily_limit_reached limit=%s", active_budget.limit)
+                raise OcrError("DAILY_LIMIT")
             try:
                 return await self._request(payload)
             except _Retryable:
@@ -166,19 +170,10 @@ class OcrDailyBudget:
         self._used += 1
         return True
 
-def _normalized(line: str) -> str:
-    return re.sub(r"\W+", " ", line.casefold()).strip()
-
 def _new_lines(transcript: str, existing: str) -> str:
-    """Drop transcript lines that the text layer already has, so PDF page renders do not duplicate it."""
-    known = {_normalized(line) for line in existing.splitlines()}
-    flat = _normalized(existing)
-    kept = []
-    for line in transcript.splitlines():
-        key = _normalized(line)
-        if key and key not in known and key not in flat:
-            kept.append(line.rstrip())
-    return "\n".join(kept).strip()
+    """Remove only complete exact text-layer lines; punctuation and case carry evidence."""
+    known = set(existing.strip().splitlines())
+    return "\n".join(line for line in transcript.splitlines() if line.strip() and line not in known).strip()
 
 class OcrService:
     """Transcribe selected images with bounded cost and explicit per-page outcomes."""
@@ -187,8 +182,9 @@ class OcrService:
                  *, budget: OcrDailyBudget | None = None) -> None:
         self._settings = settings
         self._client = client
-        self._cache = cache
+        self._cache = cache if settings.ocr_persistent_cache_enabled else None
         self._budget = budget or OcrDailyBudget(settings.ocr_daily_page_limit)
+        self._gate = asyncio.Semaphore(settings.ocr_max_concurrency)
 
     def _key(self, blob: bytes) -> str:
         head = f"{self._settings.ocr_config_version}|{self._settings.ocr_model}|{PROMPT_VERSION}|".encode()
@@ -196,7 +192,7 @@ class OcrService:
 
     async def enrich(self, result: ExtractionResult, directory: Path, budget_seconds: float) -> ExtractionResult:
         """Keep text-layer content intact and report every attempted page, including failures."""
-        pages = self._read_manifest(result, directory)
+        pages, dropped = self._read_manifest(result, directory)
         if not pages:
             return result
         try:
@@ -204,22 +200,27 @@ class OcrService:
                 outcomes = {p: OcrPage(position=p, status="BUDGET_EXHAUSTED", reason="TIME_BUDGET") for p in pages}
                 return self._merge(result, {}, outcomes)
             transcripts, outcomes = await self._transcribe(pages, time.monotonic() + budget_seconds)
+            for position in dropped:
+                if outcomes[position].status in {"COMPLETED", "NO_TEXT"}:
+                    logger.warning("ocr_incomplete_page reason=image_limit_exceeded")
+                    outcomes[position] = OcrPage(position=position, status="FAILED", reason="RENDER_FAILED")
             return self._merge(result, transcripts, outcomes)
         except Exception as exc:
             logger.warning("ocr_enrich_failed exception_type=%s", type(exc).__name__)
             return self._merge(result, {}, {p: OcrPage(position=p, status="FAILED", reason="PROVIDER_ERROR") for p in pages})
 
-    def _read_manifest(self, result: ExtractionResult, directory: Path) -> dict[int, list[bytes]]:
+    def _read_manifest(self, result: ExtractionResult, directory: Path) -> tuple[dict[int, list[bytes]], set[int]]:
         manifest = directory / OCR_MANIFEST
         if not manifest.is_file():
-            return {}
+            return {}, set()
         try:
             entries = json.loads(manifest.read_text(encoding="utf-8"))["pages"]
         except (ValueError, KeyError, OSError):
-            return {}
+            return {}, set()
         positions = {s.position for s in result.spans if s.kind != "NOTES"}
         ordered = [entry for entry in entries if isinstance(entry, dict) and entry.get("position") in positions]
         pages: dict[int, list[bytes]] = {}
+        dropped: set[int] = set()
         root = directory.resolve()
         for entry in ordered[:self._settings.ocr_max_pages]:
             blobs = []
@@ -227,14 +228,18 @@ class OcrService:
                 path = (directory / str(name)).resolve()
                 if path.parent == root and path.is_file():
                     blobs.append(path.read_bytes())
-            if blobs:
+            if entry.get("dropped_image_count", 0) > 0:
+                dropped.add(entry["position"])
+            if blobs or entry["position"] in dropped:
                 pages[entry["position"]] = blobs
-        return pages
+        return pages, dropped
 
     async def _transcribe(self, pages: dict[int, list[bytes]],
                           deadline: float) -> tuple[dict[int, str], dict[int, OcrPage]]:
         unique = {self._key(blob): blob for blobs in pages.values() for blob in blobs}
         cached: dict[str, str] = {}
+        if self._settings.ocr_persistent_cache_enabled and self._cache is None:
+            return {}, {p: OcrPage(position=p, status="FAILED", reason="CACHE_UNAVAILABLE") for p in pages}
         if self._cache is not None:
             try:
                 cached = await self._cache.get_many(list(unique))
@@ -244,30 +249,32 @@ class OcrService:
                 return {}, {p: OcrPage(position=p, status="FAILED", reason="CACHE_UNAVAILABLE") for p in pages}
         fresh: dict[str, str] = {}
         failures: dict[str, tuple[str, str]] = {}
-        gate = asyncio.Semaphore(self._settings.ocr_max_concurrency)
-
         async def one(key: str, blob: bytes) -> None:
-            async with gate:
-                remaining = deadline - time.monotonic()
-                if remaining < MIN_BUDGET_SECONDS:
-                    failures[key] = ("BUDGET_EXHAUSTED", "TIME_BUDGET")
-                    return
-                if not self._budget.try_acquire():
-                    failures[key] = ("BUDGET_EXHAUSTED", "DAILY_LIMIT")
-                    logger.warning("ocr_daily_limit_reached limit=%s", self._budget.limit)
-                    return
-                try:
-                    fresh[key] = await asyncio.wait_for(self._client.transcribe(blob), min(
-                        remaining, self._settings.ocr_timeout_ms / 1000 * self._settings.ocr_max_attempts))
-                except Exception:
-                    failures[key] = (("BUDGET_EXHAUSTED", "TIME_BUDGET") if time.monotonic() >= deadline
-                                     else ("FAILED", "PROVIDER_ERROR"))
-                    logger.warning("ocr_image_failed")
+            timeout = asyncio.timeout(max(0, deadline - time.monotonic()))
+            try:
+                # Admission and provider retries share the parser's original deadline.
+                async with timeout:
+                    async with self._gate:
+                        remaining = deadline - time.monotonic()
+                        if remaining < MIN_BUDGET_SECONDS:
+                            failures[key] = ("BUDGET_EXHAUSTED", "TIME_BUDGET")
+                            return
+                        fresh[key] = await asyncio.wait_for(self._client.transcribe(blob, budget=self._budget), min(
+                            remaining, self._settings.ocr_timeout_ms / 1000 * self._settings.ocr_max_attempts))
+            except OcrError as exc:
+                failures[key] = (("BUDGET_EXHAUSTED", "DAILY_LIMIT") if str(exc) == "DAILY_LIMIT"
+                                 else ("FAILED", "PROVIDER_ERROR"))
+                logger.warning("ocr_image_failed")
+            except Exception:
+                failures[key] = (("BUDGET_EXHAUSTED", "TIME_BUDGET") if timeout.expired() or time.monotonic() >= deadline
+                                 else ("FAILED", "PROVIDER_ERROR"))
+                logger.warning("ocr_image_failed")
 
         await asyncio.gather(*(one(key, blob) for key, blob in unique.items() if key not in cached))
         if fresh and self._cache is not None:
             try:
-                await self._cache.put_many(fresh)
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    await self._cache.put_many(fresh)
             except Exception as exc:
                 logger.warning("ocr_cache_failure stage=put exception_type=%s", type(exc).__name__)
                 # The BE extraction checkpoint still preserves successful page text/status.
@@ -301,7 +308,8 @@ class OcrService:
                 continue
             addition = _new_lines(transcript, span.text)
             if not addition:
-                pages[span.position] = OcrPage(position=span.position, status="COMPLETED", reason="NO_ADDITIONAL_TEXT")
+                if pages[span.position].status in {"COMPLETED", "NO_TEXT"}:
+                    pages[span.position] = OcrPage(position=span.position, status="COMPLETED", reason="NO_ADDITIONAL_TEXT")
                 continue
             if total + len(addition) + 2 > MAX_TEXT_CHARS:
                 pages[span.position] = OcrPage(position=span.position, status="FAILED", reason="TEXT_LIMIT")
@@ -314,7 +322,8 @@ class OcrService:
             quality = result.quality.model_copy(update={"ocr_pages": [pages[p] for p in sorted(pages)]})
             return result.model_copy(update={"quality": quality})
         quality = result.quality
-        suspected = [p for p in (quality.ocr_suspected_units if quality else []) if p not in recovered]
+        completed = {p for p in recovered if pages[p].status == "COMPLETED"}
+        suspected = [p for p in (quality.ocr_suspected_units if quality else []) if p not in completed]
         base = [span for span in spans if span.kind == base_kind]
         blank = [span.position for span in base if not span.text.strip() and span.position not in suspected]
         content_units = sum(bool(span.text.strip()) for span in base)

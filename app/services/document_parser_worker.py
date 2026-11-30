@@ -22,6 +22,9 @@ from app.schemas.document import (
 
 if TYPE_CHECKING:
     from PIL import Image
+    from pptx.opc.package import Part
+    from pptx.oxml.xmlchemy import BaseOxmlElement
+    from pptx.slide import Slide
 
 # Header/footer-only text is not evidence of a usable source.
 MIN_USEFUL_CHARS = 200
@@ -87,7 +90,8 @@ def _encode_image(image: "Image.Image", max_bytes: int) -> bytes | None:
         scale *= 0.7
     return None
 
-def _write_candidates(render: OcrRender, candidates: dict[int, list[bytes]]) -> None:
+def _write_candidates(render: OcrRender, candidates: dict[int, list[bytes]],
+                      dropped_images: dict[int, int] | None = None) -> None:
     """Persist encoded images plus a manifest outside the bounded JSON result."""
     render.directory.mkdir(parents=True, exist_ok=True)
     pages = []
@@ -97,7 +101,8 @@ def _write_candidates(render: OcrRender, candidates: dict[int, list[bytes]]) -> 
             name = f"ocr-{position}-{index}.img"
             (render.directory / name).write_bytes(blob)
             names.append(name)
-        pages.append({"position": position, "images": names})
+        pages.append({"position": position, "images": names,
+                      "dropped_image_count": (dropped_images or {}).get(position, 0)})
     (render.directory / OCR_MANIFEST).write_text(json.dumps({"pages": pages}), encoding="utf-8")
 
 def _render_pdf_pages(data: bytes, positions: list[int], render: OcrRender) -> dict[int, list[bytes]]:
@@ -124,11 +129,49 @@ def _render_pdf_pages(data: bytes, positions: list[int], render: OcrRender) -> d
         document.close()
     return result
 
-def _slide_images(shapes: object, render: OcrRender) -> list[bytes]:
-    """Re-encode the largest embedded pictures of one slide, ignoring icons and bad formats."""
+def _slide_background(slide: "Slide") -> tuple["Part", list["BaseOxmlElement"]] | None:
+    """Resolve the effective background and the part owning its image relationships."""
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.oxml import parse_xml
+
+    for owner in (slide, slide.slide_layout, slide.slide_layout.slide_master):
+        background = owner._element.cSld.bg
+        if background is None:
+            continue
+        if background.bgPr is not None:
+            return owner.part, background.bgPr.xpath(".//a:blip")
+        reference = background.bgRef
+        if reference is None:
+            return None
+        index = int(reference.get("idx", "0"))
+        if index in (0, 1000):
+            return None
+        # Style references are one-based; background styles start at 1001.
+        theme = slide.slide_layout.slide_master.part.part_related_by(RT.THEME)
+        root = parse_xml(theme.blob)
+        styles = root.xpath("./a:themeElements/a:fmtScheme/" + (
+            "a:bgFillStyleLst/*" if index >= 1001 else "a:fillStyleLst/*"
+        ))
+        offset = index - 1001 if index >= 1001 else index - 1
+        return (theme, styles[offset].xpath(".//a:blip")) if 0 <= offset < len(styles) else None
+    return None
+
+
+def _slide_images(slide: "Slide", render: OcrRender) -> tuple[list[bytes], int]:
+    """Encode effective background and shape pictures, reporting valid images omitted."""
     from PIL import Image
+    from pptx.oxml.ns import qn
     from pptx.shapes.picture import Picture
     found: list[tuple[int, "Image.Image"]] = []
+
+    def add(blob: bytes) -> None:
+        image = Image.open(io.BytesIO(blob))
+        width, height = image.size
+        if min(width, height) < OCR_MIN_IMAGE_SIDE or width * height > OCR_MAX_PIXELS:
+            image.close()
+            return
+        image.load()
+        found.append((width * height, image))
 
     def visit(items: object) -> None:
         for shape in items:
@@ -136,26 +179,33 @@ def _slide_images(shapes: object, render: OcrRender) -> list[bytes]:
                 visit(shape.shapes)
             elif isinstance(shape, Picture):
                 try:
-                    image = Image.open(io.BytesIO(shape.image.blob))
-                    width, height = image.size
-                    if (min(width, height) < OCR_MIN_IMAGE_SIDE or width * height > OCR_MAX_PIXELS):
-                        continue
-                    image.load()
-                    found.append((width * height, image))
+                    add(shape.image.blob)
                 except Exception:
                     continue
 
-    visit(shapes)
+    visit(slide.shapes)
+    background = _slide_background(slide)
+    if background is not None:
+        part, blips = background
+        for blip in blips:
+            try:
+                add(part.related_part(blip.get(qn("r:embed"))).blob)
+            except Exception:
+                continue
     found.sort(key=lambda item: item[0], reverse=True)
     blobs = []
-    for _, image in found[:OCR_MAX_IMAGES_PER_SLIDE]:
-        try:
-            encoded = _encode_image(image, render.max_image_bytes)
-        except Exception:
-            continue
-        if encoded:
-            blobs.append(encoded)
-    return blobs
+    try:
+        for _, image in found[:OCR_MAX_IMAGES_PER_SLIDE]:
+            try:
+                encoded = _encode_image(image, render.max_image_bytes)
+            except Exception:
+                continue
+            if encoded:
+                blobs.append(encoded)
+    finally:
+        for _, image in found:
+            image.close()
+    return blobs, len(found) - len(blobs)
 
 
 ZIP_EXPANSION_LIMIT = 100 * 1024 * 1024
@@ -274,8 +324,6 @@ def extract(path: Path, source_type: str, include_notes: bool,
                 image_units.add(number)
     elif source_type == "PPTX":
         from pptx import Presentation
-        from pptx.opc.constants import RELATIONSHIP_TYPE as RT
-        from pptx.oxml import parse_xml
         from pptx.shapes.picture import Picture
         from pptx.slide import Slide
         presentation = Presentation(checked_pptx(data))
@@ -300,27 +348,8 @@ def extract(path: Path, source_type: str, include_notes: bool,
                        for shape in shapes)
 
         def background_has_image(slide: Slide) -> bool:
-            for owner in (slide, slide.slide_layout, slide.slide_layout.slide_master):
-                background = owner._element.cSld.bg
-                if background is None:
-                    continue
-                if background.bgPr is not None:
-                    return bool(background.bgPr.xpath(".//a:blip"))
-                reference = background.bgRef
-                if reference is None:
-                    return False
-                index = int(reference.get("idx", "0"))
-                if index in (0, 1000):
-                    return False
-                # Style references are one-based; background styles start at 1001.
-                theme = slide.slide_layout.slide_master.part.part_related_by(RT.THEME)
-                root = parse_xml(theme.blob)
-                styles = root.xpath("./a:themeElements/a:fmtScheme/" + (
-                    "a:bgFillStyleLst/*" if index >= 1001 else "a:fillStyleLst/*"
-                ))
-                offset = index - 1001 if index >= 1001 else index - 1
-                return 0 <= offset < len(styles) and bool(styles[offset].xpath(".//a:blip"))
-            return False
+            background = _slide_background(slide)
+            return background is not None and bool(background[1])
 
         for number, slide in enumerate(presentation.slides, 1):
             text = "\n".join(shape_text(slide.shapes))
@@ -355,14 +384,16 @@ def extract(path: Path, source_type: str, include_notes: bool,
         for position in ordered[ocr_render.max_pages:]:
             outcomes[position] = OcrPage(position=position, status="BUDGET_EXHAUSTED", reason="PAGE_LIMIT")
         candidates: dict[int, list[bytes]] = {}
+        dropped_images: dict[int, int] = {}
         try:
             if source_type == "PDF" and wanted:
                 candidates = _render_pdf_pages(data, wanted, ocr_render)
             elif source_type == "PPTX":
                 for position in wanted:
-                    blobs = _slide_images(slide_map[position].shapes, ocr_render)
+                    blobs, dropped = _slide_images(slide_map[position], ocr_render)
                     if blobs:
                         candidates[position] = blobs
+                        dropped_images[position] = dropped
             for position in wanted:
                 if position not in candidates:
                     no_images = source_type == "PPTX" and position not in image_units
@@ -370,7 +401,7 @@ def extract(path: Path, source_type: str, include_notes: bool,
                         status="NO_TEXT" if no_images else "FAILED",
                         reason="NO_ADDITIONAL_TEXT" if no_images else "RENDER_FAILED")
             if candidates:
-                _write_candidates(ocr_render, candidates)
+                _write_candidates(ocr_render, candidates, dropped_images)
         except Exception:
             for position in wanted:
                 outcomes[position] = OcrPage(position=position, status="FAILED", reason="RENDER_FAILED")

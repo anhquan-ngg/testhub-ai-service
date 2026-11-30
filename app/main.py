@@ -34,9 +34,24 @@ def create_app(
         app.state.rag = None
         app.state.grounded_generator = None
         rag_repository = embedding = None
-        if config.rag_enabled:
+        storage_available = False
+        if config.rag_enabled or (config.ocr_enabled and config.ocr_persistent_cache_enabled):
             try:
                 from app.repositories.vector_repository import VectorRepository
+                if not config.rag_database_url:
+                    raise ValueError("storage_not_configured")
+                if sys.platform == "win32":
+                    from app.repositories.windows_pool import SelectorRepository
+                    rag_repository = SelectorRepository()
+                    await rag_repository.open(lambda: VectorRepository(config.rag_database_url))
+                else:
+                    rag_repository = VectorRepository(config.rag_database_url)
+                    await rag_repository.open()
+                storage_available = True
+            except Exception:
+                logger.warning("rag_storage_initialization_unavailable")
+        if config.rag_enabled and storage_available:
+            try:
                 from app.services.embedding import GoogleEmbeddingProvider
                 from app.services.retrieval import RagService
                 embedding = GoogleEmbeddingProvider(
@@ -53,13 +68,6 @@ def create_app(
                     daily_warn_percent=config.embedding_daily_warn_percent,
                     daily_indexing_percent=config.embedding_daily_indexing_percent,
                 )
-                if sys.platform == "win32":
-                    from app.repositories.windows_pool import SelectorRepository
-                    rag_repository = SelectorRepository()
-                    await rag_repository.open(lambda: VectorRepository(config.rag_database_url))
-                else:
-                    rag_repository = VectorRepository(config.rag_database_url)
-                    await rag_repository.open()
                 if config.embedding_persistent_cache_enabled:
                     from app.repositories.embedding_cache import RepositoryEmbeddingCache
                     embedding.attach_persistent_cache(RepositoryEmbeddingCache(
@@ -72,7 +80,7 @@ def create_app(
             try:
                 from app.services.ocr import OcrClient, OcrService
                 ocr_cache = None
-                if config.ocr_persistent_cache_enabled and rag_repository is not None:
+                if config.ocr_persistent_cache_enabled and storage_available:
                     from app.repositories.ocr_cache import RepositoryOcrCache
                     ocr_cache = RepositoryOcrCache(rag_repository, config.ocr_cache_ttl_days)
                 ocr_client = OcrClient(config)
