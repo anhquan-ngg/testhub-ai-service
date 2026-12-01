@@ -12,6 +12,7 @@ from app.services.rag_errors import RagError
 from app.services.retrieval import RagService
 from app.services.grounded_generation import GroundedGeneration
 from app.schemas.grounded_generation import GroundedGenerateRequest, GroundedGenerateResponse
+from app.schemas.question import ReviseRequest, ReviseResponse
 from app.schemas.knowledge_plan import (EvidenceCheckRequest, EvidenceCheckResponse, OutlineRequest, OutlineResponse)
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,11 @@ async def generate(input: GroundedGenerateRequest,service: GroundedGeneration = 
     """Generate evidence-cited questions from fully scoped READY indexes."""
     return await service.generate(input)
 
+
+@router.post("/revise", response_model=ReviseResponse)
+async def revise(input: ReviseRequest, service: GroundedGeneration = Depends(get_grounded)) -> ReviseResponse:
+    """Rewrite one draft (easier, harder, new distractors, standalone stem) from supplied quotes only."""
+    return await service.generator.revise(input)
 
 @router.post("/outline", response_model=OutlineResponse)
 async def outline(input: OutlineRequest, service: RagService = Depends(get_rag)) -> OutlineResponse:

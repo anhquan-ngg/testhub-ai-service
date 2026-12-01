@@ -79,6 +79,24 @@ def page_role(text: str) -> str:
             return role
     return "CONTENT"
 
+def divider_page(text: str) -> bool:
+    """True for a page that only lists numbered sub-sections (a chapter divider/agenda), with no prose.
+
+    Such a page carries no knowledge of its own: every line is a numbered heading, a bullet title or a page
+    number. It is never borrowed as evidence for a neighbouring topic and never blocks a slot on OCR.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    body = [line for line in lines if not re.fullmatch(r"\d{1,3}", line)]
+    # A dotted number followed by a short title; "2.2. 1st Normal Form" counts although SECTION rejects it.
+    outline = re.compile(r"^\s*(?:\d+\.)+\d*\s+\S.{0,120}$|^\s*\d+[.)]\s+\S.{0,120}$")
+    headings = [line for line in body if outline.match(line) and not table_row(line)]
+    # Numbered factual steps can also match the outline pattern.
+    return (len(headings) >= 3 and headings == body
+            and not any(CHAPTER.match(line) for line in body)
+            and not substantive_facts(text))
+
 def table_row(line: str) -> bool:
     """Detect a data row that starts with a bare number (ID/code), never a dotted section number.
 
@@ -156,25 +174,26 @@ def expand_thin_scopes(records: dict[str, dict], meta: dict[str, tuple[str, str 
         for other_key, other in records.items():
             if other_key != key and meta.get(other_key) == (code, scope) and other["origin"] == "HEADING" \
                     and not thin(original[other_key]) and min(index.get(u, -1) for u in original[other_key]) > last:
-                added |= original[other_key] - own
+                added |= original[other_key] - own - excluded
         if thin(own | added):
             for unit in pages[last + 1:last + 1 + FORWARD_WINDOW]:
-                if unit in excluded:
-                    continue
                 if unit_chapters.get(unit, set()) - {own_chapter}:
                     break
                 if any(other.count(".") <= code.count(".") for other in unit_codes.get(unit, ())):
                     break
-                added.add(unit)
+                if unit not in excluded:
+                    added.add(unit)
         if thin(own | added):
             # Include the chapter's overview, but never cross its heading page.
             chapter_start = max((position for position in range(first + 1)
                                  if own_chapter in unit_chapters.get(pages[position], ())), default=0)
             for unit in reversed(pages[max(chapter_start, first - BACKWARD_WINDOW):first]):
-                if unit in excluded:
-                    continue
                 if unit_chapters.get(unit, set()) - {own_chapter}:
                     break
+                if unit in excluded:
+                    if any(other.count(".") <= code.count(".") for other in unit_codes.get(unit, ())):
+                        break
+                    continue
                 if body[unit] >= THIN_BODY_CHARS:
                     added.add(unit)
                     break
@@ -247,8 +266,6 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
     roles = {unit: page_role(texts[unit]) if unit[0] != "NOTES" else "CONTENT" for unit in units}
     excluded = {unit for unit, role in roles.items() if role in NONCONTENT_ROLES}
     for unit in units:
-        if unit in excluded:
-            continue
         text = texts[unit]
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         found = False
@@ -263,9 +280,14 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                     continue
                 if not chapter and table_row(line):
                     continue
+                code, name = (chapter or section).groups()
+                unit_codes[unit].add(code)
+                if unit in excluded:
+                    if chapter:
+                        unit_chapters[unit].add(str(uuid5(index_id, f"excluded-chapter:{unit}:{code}")))
+                    continue
                 found = True
                 headings += 1
-                code, name = (chapter or section).groups()
                 continuation = heading_continuation(lines, line_index) if name.strip() else ""
                 if continuation:
                     name, line = f"{name} {continuation}", f"{line} {continuation}"
@@ -295,7 +317,6 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                            "heading:" + (parent or "root") + ":" + code + ":" + normalized.casefold())
                 code_to_id[(scope, code)] = node
                 meta[node] = (code, scope)
-                unit_codes[unit].add(code)
                 if chapter:
                     unit_chapters[unit].add(node)
                     current_part = node
@@ -306,6 +327,8 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
                     active.append(cursor)
                     records[cursor]["source_units"].add(unit)
                     cursor = records[cursor]["parent_id"]
+        if unit in excluded:
+            continue
         # Agenda pages may name headings, but they never extend a topic or create one on their own.
         if roles[unit] == "AGENDA" and not found:
             excluded.add(unit)
@@ -329,7 +352,16 @@ def content_map(index_id: UUID, title: str, chunks: list[dict]) -> OutlineRespon
             active = []
     if not records:
         raise RagError("RAG_OUTLINE_UNAVAILABLE", 422)
-    expanded = expand_thin_scopes(records, meta, texts, units, unit_codes, unit_chapters, excluded)
+    # Dividers are never borrowed as extra evidence, and a topic that has real content pages drops the
+    # outline-only pages that merely listed it. A topic whose only page is a divider keeps it.
+    dividers = {unit for unit in units if unit[0] != "NOTES" and divider_page(texts[unit])}
+    expanded = expand_thin_scopes(records, meta, texts, units, unit_codes, unit_chapters, excluded | dividers)
+    for record in records.values():
+        if record["origin"] != "HEADING" or not record["parent_id"]:
+            continue
+        content = {unit for unit in record["source_units"] if unit not in dividers}
+        if content:
+            record["source_units"] = content
     disambiguated = disambiguate_siblings(records)
     nodes = [OutlineNode(**{**record, "source_units": [SourceUnit(kind=kind, position=position)
              for kind, position in sorted(record["source_units"], key=lambda unit: (unit[1], unit[0]))]}) for record in records.values()]
@@ -498,10 +530,18 @@ def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[in
         needed_facts, needed_chars = thresholds[item.question_format]
         if item.question_type == "MULTIPLE_CHOICE":
             needed_facts, needed_chars = max(2, needed_facts), max(200, needed_chars)
-        incomplete = any(position in tracked and pages.get(position) not in {"COMPLETED", "NO_TEXT"}
-                         for _, position in units)
+        # Dividers, agendas and title/closing pages carry no knowledge, so their pending OCR never blocks a slot.
+        waiting = [unit for unit in units
+                   if unit[1] in tracked and pages.get(unit[1]) not in {"COMPLETED", "NO_TEXT"}
+                   and not (unit in texts and (divider_page(texts[unit]) or page_role(texts[unit]) != "CONTENT"))]
         scoped_text = "\n".join(texts[unit] for unit in sorted(found, key=lambda value: (value[1], value[0])))
         title, objective = getattr(item, "knowledge_title", None), getattr(item, "objective", None)
+        sufficient = False
+        if waiting:
+            # Readable pages that already meet the level's depth are enough; otherwise OCR may still add facts.
+            sufficient = (len(found) == len(units) and len(facts) >= needed_facts and substantive >= needed_chars
+                          and substantive >= 100)
+        incomplete = bool(waiting) and not sufficient
         if incomplete:
             status, reason = "OCR_INCOMPLETE", "OCR_NOT_FINISHED"
         elif len(found) != len(units):
@@ -517,7 +557,7 @@ def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[in
         elif objective_mismatch(title, objective, scoped_text):
             status, reason = "OBJECTIVE_MISMATCH", "OBJECTIVE_TOPIC_NOT_FOUND"
         else:
-            status, reason = "OK", "SUFFICIENT_LOCAL_EVIDENCE"
+            status, reason = "OK", "SUFFICIENT_LOCAL_EVIDENCE_PENDING_OCR" if waiting else "SUFFICIENT_LOCAL_EVIDENCE"
         results.append({"id": item.id, "status": status, "body_chars": chars, "unit_count": len(found),
                         "substantive_chars": substantive, "fact_count": len(facts), "reason": reason,
                         "excerpt": select_excerpt(texts, found, topic_terms(title, objective)) if found else ""})

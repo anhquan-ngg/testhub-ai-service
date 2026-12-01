@@ -8,11 +8,12 @@ This is a standalone Python repository, not a Python worker inside the NestJS ap
 
 ## Key Features
 
-- Generate Vietnamese `SINGLE_CHOICE` and `MULTIPLE_CHOICE` questions with ordered cognitive-level slots and four distinct options.
+- Generate `SINGLE_CHOICE` and `MULTIPLE_CHOICE` questions with ordered cognitive-level slots and four distinct options. Text requests default to Vietnamese and can opt into English.
+- `NEW_DISTRACTORS` preserves the original question stem and exact correct option texts, including drafts with three correct choices. Revisions that change the stem or correct options are rejected.
 - Select Gemini or an OpenAI-compatible 9Router generation adapter; optionally fall back from 9Router to Gemini for eligible availability failures only.
 - Extract PDF pages and PPTX slides/optional notes with original positions, hashes, text offsets, and per-unit diagnostics. Explicit, plan-targeted supplemental vision OCR is optional; ordinary extraction never calls it.
 - Index and retrieve owner-scoped document chunks using Google embeddings and PostgreSQL/pgvector.
-- Propose source-wide knowledge outlines for backend-owned plans and generate against frozen plan slots, source units, and objectives. Standalone summary/reference labels and heading-less agendas do not widen topic scope; numbered agenda headings still propose topics. Objective mismatch checks require evidence of a shared language, not just accented names.
+- Propose source-wide knowledge outlines for backend-owned plans and generate against frozen plan slots, source units, and objectives. Standalone summary/reference labels and heading-less agendas do not widen topic scope; numbered agenda headings still propose topics. Outline-only dividers and excluded pages with chapter or section markers can stop scope expansion without being borrowed as evidence. Excluded pages without structural markers do not stop expansion. Numbered algorithm steps with substantive facts are not dividers. Objective mismatch checks require evidence of a shared language, not just accented names.
 - Validate citations, counts, answers, and complete-batch output. Valid evidence refusals return a distinct domain error rather than partial questions.
 
 ## Technology Stack
@@ -282,6 +283,8 @@ In grounded generation, a valid model evidence refusal, including legacy empty-q
 
 The request rows expand into ordered slots. The server supplies each slot's type and cognitive level; a single-choice slot requires exactly one correct option, while a multiple-choice slot requires two or three. Do not combine `question_configs` with the legacy `question_format`/`count` fields.
 
+Optional `generation_options` works with either blueprint form. `output_language` is `vi` (default) or `en`; `reading_level` is `GENERAL` (default), `BASIC`, or `ACADEMIC`; `teacher_note` is optional text up to 500 characters after trimming. Omitting the object or sending `null` preserves Vietnamese output. These preferences shape wording and topic emphasis only; facts must still come from `text`, and the answer rules and response format stay the same.
+
 The legacy `text-generation.v1` endpoint is an explicit exception to the grounded no-cognitive-downgrade/refusal policy. Its cognitive tasks are advisory prompt targets, not a verified evidence-sufficiency guarantee: `RawQuestionList` and both text providers accept questions only, not `unsupported_slots`. Empty output fails count validation instead of becoming a structured evidence refusal. Use grounded generation for the no-downgrade/refusal flow; extending this policy to text generation requires coordinated provider, parser and contract support, not prompt-only refusal instructions.
 
 Example request (synthetic source text):
@@ -292,7 +295,8 @@ Example request (synthetic source text):
   "question_configs": [
     {"question_type": "SINGLE_CHOICE", "question_format": "KNOWLEDGE", "count": 1},
     {"question_type": "MULTIPLE_CHOICE", "question_format": "UNDERSTANDING", "count": 1}
-  ]
+  ],
+  "generation_options": {"output_language": "en", "reading_level": "BASIC"}
 }
 ```
 
@@ -314,7 +318,7 @@ Example response (illustrative only, not a provider result):
       ]
     },
     {
-      "question_text": "Which statements match the source?",
+      "question_text": "Which statements correctly describe how stacks and queues order items? Select all that apply.",
       "question_type": "MULTIPLE_CHOICE",
       "question_format": "UNDERSTANDING",
       "correct_answer": null,

@@ -86,8 +86,11 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
   slot (target 1/3 for single, 2/2 for multiple); the SDK schema requires 4 options.
   Keep the 2-3 correct-option validator for multiple-choice compatibility. Answer
   failures log only slot/type/count metadata, never answer text or provider JSON.
-- Both text-generation.v1 fixtures now use question_configs; keep them identical.
-  RAG OpenAPI was regenerated. ESSAY generation is not supported.
+- Both text-generation.v1 fixtures use question_configs; keep them identical.
+  Legacy text requests also accept optional `generation_options` using the shared
+  style schema. Default to Vietnamese without adding a conflicting language rule
+  when English is selected; wording preferences never relax source or answer rules.
+  ESSAY generation is not supported.
 
 ## Grounded document question generation (2026-10-23)
 

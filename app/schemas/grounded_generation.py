@@ -1,13 +1,15 @@
 """rag-generation.v1: validated source evidence accompanies every generated draft."""
 from typing import Literal, Self
 from pydantic import BaseModel, Field, model_validator
-from app.schemas.question import RawQuestion, RawQuestionList, GeneratedQuestion, QuestionBlueprint, GeminiQuestion
+from app.schemas.question import (RawQuestion, RawQuestionList, GeneratedQuestion, QuestionBlueprint, GeminiQuestion,
+                                  GenerationOptions)
 from app.schemas.rag import RetrieveRequest, RetrievedChunk, Uuid, StrictModel, Hash
 from app.schemas.knowledge_plan import PlanItem
 
 class GroundedGenerateRequest(RetrieveRequest, QuestionBlueprint):
     """Retrieval scope plus legacy question_format/count or ordered question_configs."""
     plan_items: list[PlanItem] | None = Field(default=None, min_length=1, max_length=20)
+    generation_options: GenerationOptions | None = None
 
     @model_validator(mode="after")
     def planned_slots(self) -> Self:

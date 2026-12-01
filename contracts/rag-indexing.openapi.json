@@ -1431,6 +1431,45 @@
         ],
         "title": "ExtractionResult"
       },
+      "GenerationOptions": {
+        "properties": {
+          "teacher_note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Teacher Note"
+          },
+          "output_language": {
+            "type": "string",
+            "enum": [
+              "vi",
+              "en"
+            ],
+            "title": "Output Language",
+            "default": "vi"
+          },
+          "reading_level": {
+            "type": "string",
+            "enum": [
+              "GENERAL",
+              "BASIC",
+              "ACADEMIC"
+            ],
+            "title": "Reading Level",
+            "default": "GENERAL"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "GenerationOptions",
+        "description": "Lecturer style preferences. They shape wording only, never evidence or answer rules."
+      },
       "GroundedGenerateRequest": {
         "properties": {
           "question_format": {
@@ -1536,6 +1575,16 @@
               }
             ],
             "title": "Plan Items"
+          },
+          "generation_options": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GenerationOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,

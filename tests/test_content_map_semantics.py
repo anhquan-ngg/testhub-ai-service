@@ -220,3 +220,108 @@ def test_excerpt_is_bounded_original_source_and_deterministic_across_chunk_order
     assert result["excerpt"] in text
     assert result["reason"] == "SUFFICIENT_LOCAL_EVIDENCE"
     assert result == evidence(text)
+
+
+def test_divider_page_pending_ocr_does_not_block_a_slot_with_readable_content():
+    from app.schemas.document import OcrPage
+    divider = "2. Normal Forms\n2.1. Introduction\n2.2. 1st Normal Form\n2.3. 2nd Normal Form\n13"
+    chunks = pages_chunks({1: divider, 2: "2.1. Introduction\n" + PROSE})
+    item = EvidenceCheckItem(id="row", source_units=[{"kind": "PAGE", "position": 1}, {"kind": "PAGE", "position": 2}])
+    waiting = [OcrPage(position=1, status="PENDING")]
+    result = check_evidence(chunks, [item], [1], waiting)[0]
+    assert result["status"] == "OK"
+    assert result["reason"] in {"SUFFICIENT_LOCAL_EVIDENCE", "SUFFICIENT_LOCAL_EVIDENCE_PENDING_OCR"}
+
+
+def test_pending_ocr_on_a_content_page_still_blocks_when_readable_text_is_not_enough():
+    from app.schemas.document import OcrPage
+    chunks = pages_chunks({1: "1. Normalization\nShort note.", 2: "2. Next\n" + PROSE})
+    item = EvidenceCheckItem(id="row", source_units=[{"kind": "PAGE", "position": 1}])
+    result = check_evidence(chunks, [item], [1], [OcrPage(position=1, status="PENDING")])[0]
+    assert result["status"] == "OCR_INCOMPLETE"
+
+
+def test_failed_ocr_on_a_content_page_with_enough_text_does_not_block_but_a_missing_unit_does():
+    from app.schemas.document import OcrPage
+    chunks = pages_chunks({1: "1. Normalization\n" + PROSE})
+    present = EvidenceCheckItem(id="a", source_units=[{"kind": "PAGE", "position": 1}])
+    missing = EvidenceCheckItem(id="b", source_units=[{"kind": "PAGE", "position": 1}, {"kind": "PAGE", "position": 9}])
+    failed = [OcrPage(position=1, status="FAILED", reason="PROVIDER_ERROR")]
+    ok, gone = check_evidence(chunks, [present, missing], [1], failed)
+    assert ok["status"] == "OK"
+    assert ok["reason"] == "SUFFICIENT_LOCAL_EVIDENCE_PENDING_OCR"
+    assert gone["status"] == "OCR_INCOMPLETE"
+
+
+def test_dividers_are_never_borrowed_as_a_topics_evidence():
+    result = content_map(uuid4(), "Course", pages_chunks({
+        1: "1. Normalization\n1.1. Motivation\n1.2. Dependencies\n1",
+        2: "1.1. Motivation\n" + PROSE,
+        3: "1.2. Dependencies\nShort",
+    }))
+    motivation = next(n for n in result.nodes if n.name == "Motivation")
+    assert [u.position for u in motivation.source_units] == [2]
+    assert 1 not in {u.position for n in result.nodes if n.name != "Normalization" for u in n.source_units}
+
+
+def test_divider_detection_requires_outline_only_content():
+    from app.services.content_map import divider_page
+    assert divider_page("3. Normalization\n3.1. Properties\n3.2. An algorithm\n3.3. Examples\n18")
+    assert not divider_page("2.1. Introduction\n" + PROSE)
+    assert not divider_page("1. Only one heading")
+
+
+def test_numbered_algorithm_steps_are_not_a_divider():
+    from app.services.content_map import divider_page
+
+    text = (
+        "1. Find all candidate keys for the relation\n"
+        "2. Compute the closure of each attribute set\n"
+        "3. Remove redundant dependencies from the cover"
+    )
+    assert len(substantive_facts(text)) == 3
+    assert not divider_page(text)
+
+
+@pytest.mark.parametrize("anchor, boundary, neighbor", [(1, 2, 3), (3, 2, 1)])
+@pytest.mark.parametrize("boundary_kind", ["chapter", "section"])
+def test_excluded_page_still_bounds_thin_scope(anchor, boundary, neighbor, boundary_kind):
+    from app.services.content_map import expand_thin_scopes
+
+    topic, divider, prose = [("PAGE", position) for position in (anchor, boundary, neighbor)]
+    records = {"topic": {"origin": "HEADING", "source_units": {topic}}}
+    expanded = expand_thin_scopes(
+        records, {"topic": ("1.1", "chapter")},
+        {topic: "1.1. Thin topic", divider: "Outline", prose: PROSE},
+        sorted([topic, divider, prose]),
+        {divider: {"1.2"}} if boundary_kind == "section" else {},
+        {divider: {"other-chapter"}} if boundary_kind == "chapter" else {},
+        {divider},
+    )
+    assert not expanded
+    assert records["topic"]["source_units"] == {topic}
+
+
+@pytest.mark.parametrize("label, borrowed", [
+    ("Summary", True),
+    ("1.2. Summary", False),
+    ("Summary\nPart II: Next chapter", False),
+])
+def test_excluded_pages_bound_expansion_only_when_structured(label, borrowed):
+    result = content_map(uuid4(), "Course", pages_chunks({
+        1: "Part I: Design\n" + PROSE,
+        2: label,
+        3: "1.3. Thin topic",
+    }))
+    topic = next(node for node in result.nodes if node.name == "Thin topic")
+    assert {unit.position for unit in topic.source_units} == ({1, 3} if borrowed else {3})
+    assert all(unit.position != 2 for node in result.nodes for unit in node.source_units)
+
+
+def test_exam_quality_rules_are_in_every_generation_prompt():
+    from app.services.prompt_builder import EXAM_QUALITY_INSTRUCTIONS
+    from app.services import grounded_generation, question_generator
+    for module in (grounded_generation, question_generator):
+        assert module.EXAM_QUALITY_INSTRUCTIONS is EXAM_QUALITY_INSTRUCTIONS
+    for phrase in ("stand alone", "theo tài liệu", "plausible", "all of the above"):
+        assert phrase in EXAM_QUALITY_INSTRUCTIONS

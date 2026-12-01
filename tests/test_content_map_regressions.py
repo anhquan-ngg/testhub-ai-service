@@ -181,8 +181,9 @@ def test_agenda_heading_expands_to_following_content_pages():
         2: "3.2.1. Xây dựng Web API với .NET Core\n" + LONG,
         3: LONG, 4: "3.2.2. Công nghệ NodeJS\n" + LONG})
     result = content_map(uuid4(), "Doc", chunks)
-    assert {1, 2, 3} <= scope_of(result, "Công nghệ .Net Core")
-    assert 4 not in scope_of(result, "Công nghệ .Net Core")
+    # The agenda page only lists the topic; the real content pages replace it as evidence.
+    assert scope_of(result, "Công nghệ .Net Core") == {2, 3}
+    assert 1 not in scope_of(result, "Công nghệ .Net Core")
     assert "TOC_SCOPE_EXPANDED" in result.warnings
 
 def test_title_only_slide_borrows_nearest_substantive_page():
