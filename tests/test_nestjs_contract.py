@@ -59,6 +59,31 @@ def test_versioned_nestjs_contract() -> None:
         assert response.json() == fixture["internal_response"]
 
 
+def test_text_contract_accepts_english_generation_options() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    question = fixture["internal_response"]["questions"][0]
+    question["question_text"] = "What is the time complexity of binary search?"
+
+    class EnglishContractProvider(ContractProvider):
+        async def generate(self, prompt: str) -> str:
+            assert "Write every question and option in English." in prompt
+            assert "Vietnamese" not in prompt
+            return await super().generate(prompt)
+
+    app = create_app(
+        Settings(gemini_api_key="fixture-only", internal_api_token=TEST_TOKEN),
+        provider_factory=lambda config: EnglishContractProvider(fixture),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/internal/generate",
+            json={**fixture["internal_request"], "generation_options": {"output_language": "en"}},
+            headers={"X-Internal-Token": TEST_TOKEN},
+        )
+        assert response.status_code == 200
+        assert response.json() == fixture["internal_response"]
+
+
 def test_nestjs_token_mismatch_is_unauthorized() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     with TestClient(build_contract_app()) as client:

@@ -1,10 +1,13 @@
 ﻿import asyncio
 import io
 import json
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from PIL import Image
 from pptx import Presentation
 
 from app.config import Settings
@@ -195,7 +198,7 @@ def test_enrich_recovers_suspected_page_and_marks_provenance(tmp_path):
     write_manifest(tmp_path, {1: [PNG]})
     cache = FakeCache()
     fake = FakeClient({PNG: "Tiêu đề\nBảng | A | B"})
-    result = run(service(fake, cache).enrich(pdf_result(), tmp_path, 20))
+    result = run(service(fake, cache).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     assert result.status == "EXTRACTED" and result.warnings == []
     assert result.spans[0].text == "Tiêu đề\nBảng | A | B"
     assert result.spans[1].text == BODY
@@ -207,9 +210,9 @@ def test_enrich_uses_cache_without_calling_model(tmp_path):
     write_manifest(tmp_path, {1: [PNG]})
     first = FakeClient({PNG: "Văn bản A"})
     cache = FakeCache()
-    run(service(first, cache).enrich(pdf_result(), tmp_path, 20))
+    run(service(first, cache).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     second = FakeClient()
-    result = run(service(second, cache).enrich(pdf_result(), tmp_path, 20))
+    result = run(service(second, cache).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     assert second.calls == [] and result.spans[0].text == "Văn bản A"
 
 
@@ -224,7 +227,7 @@ def test_enrich_dedupes_lines_already_in_text_layer(tmp_path):
     write_manifest(tmp_path, {2: [PNG]})
     base = pdf_result(suspected=(1,))
     base.spans[1].text = "Chương 1\n" + BODY
-    result = run(service(FakeClient({PNG: "Chương 1\nChi tiết mới"})).enrich(base, tmp_path, 20))
+    result = run(service(FakeClient({PNG: "Chương 1\nChi tiết mới"})).enrich(base, tmp_path, deadline=time.monotonic() + 20))
     assert result.spans[1].text.endswith("\n\nChi tiết mới")
     assert result.spans[1].text.count("Chương 1") == 1
     assert 2 in result.quality.ocr_units
@@ -234,7 +237,7 @@ def test_failed_or_partial_pages_stay_unrecovered(tmp_path):
     write_manifest(tmp_path, {1: [PNG, PNG_B]})
     fake = FakeClient({PNG: "ok"}, fail=[PNG_B])
     original = pdf_result()
-    result = run(service(fake).enrich(original, tmp_path, 20))
+    result = run(service(fake).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     assert result.spans == original.spans and result.quality.ocr_units == []
     assert [(p.position, p.status, p.reason) for p in result.quality.ocr_pages] == [(1, "FAILED", "PROVIDER_ERROR")]
     assert original.quality.ocr_pages == []
@@ -244,17 +247,17 @@ def test_respects_page_cap_daily_budget_and_time_budget(tmp_path):
     base = pdf_result(suspected=(1, 2), pages=5)
     base.spans[3].text = base.spans[4].text = BODY
     fake = FakeClient()
-    run(service(fake, ocr_max_pages=1).enrich(base, tmp_path, 20))
+    run(service(fake, ocr_max_pages=1).enrich(base, tmp_path, deadline=time.monotonic() + 20))
     assert len(fake.calls) == 1
 
     fake = FakeClient()
-    limited = run(service(fake, budget=OcrDailyBudget(1)).enrich(base, tmp_path, 20))
+    limited = run(service(fake, budget=OcrDailyBudget(1)).enrich(base, tmp_path, deadline=time.monotonic() + 20))
     assert len(fake.calls) == 1
     assert limited.quality.ocr_pages[1].status == "BUDGET_EXHAUSTED"
     assert limited.quality.ocr_pages[1].reason == "DAILY_LIMIT"
 
     fake = FakeClient()
-    timed = run(service(fake).enrich(base, tmp_path, 1))
+    timed = run(service(fake).enrich(base, tmp_path, deadline=time.monotonic() + 1))
     assert all(p.status == "BUDGET_EXHAUSTED" and p.reason == "TIME_BUDGET" for p in timed.quality.ocr_pages)
     assert timed.spans == base.spans and fake.calls == []
 
@@ -262,7 +265,7 @@ def test_respects_page_cap_daily_budget_and_time_budget(tmp_path):
 def test_fail_open_on_bad_manifest_cache_error_and_traversal(tmp_path):
     original = pdf_result()
     (tmp_path / worker.OCR_MANIFEST).write_text("{not json", encoding="utf-8")
-    assert run(service(FakeClient()).enrich(original, tmp_path, 20)) is original
+    assert run(service(FakeClient()).enrich(original, tmp_path, deadline=time.monotonic() + 20)) is original
 
     outside = tmp_path / "outside.img"
     outside.write_bytes(PNG)
@@ -271,11 +274,11 @@ def test_fail_open_on_bad_manifest_cache_error_and_traversal(tmp_path):
     (inner / worker.OCR_MANIFEST).write_text(
         json.dumps({"pages": [{"position": 1, "images": ["../outside.img"]}]}), encoding="utf-8")
     fake = FakeClient()
-    assert run(service(fake).enrich(original, inner, 20)) is original and fake.calls == []
+    assert run(service(fake).enrich(original, inner, deadline=time.monotonic() + 20)) is original and fake.calls == []
 
     write_manifest(tmp_path, {1: [PNG]})
     fake = FakeClient({PNG: "Văn bản"})
-    result = run(service(fake, FakeCache(fail=True)).enrich(original, tmp_path, 20))
+    result = run(service(fake, FakeCache(fail=True)).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     assert result.spans == original.spans and fake.calls == []
     assert result.quality.ocr_pages[0].reason == "CACHE_UNAVAILABLE"
 
@@ -387,13 +390,13 @@ def test_render_failure_is_visible_without_discarding_text(tmp_path, monkeypatch
 def test_no_text_and_duplicate_transcription_are_not_provider_failures(tmp_path):
     write_manifest(tmp_path, {2: [PNG]})
     original = pdf_result()
-    duplicate = run(service(FakeClient({PNG: BODY})).enrich(original, tmp_path, 20))
+    duplicate = run(service(FakeClient({PNG: BODY})).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     assert duplicate.quality.ocr_units == [] and duplicate.spans == original.spans
     assert duplicate.quality.ocr_pages[0].status == "COMPLETED"
     assert duplicate.quality.ocr_pages[0].reason == "NO_ADDITIONAL_TEXT"
     empty_client = FakeClient()
     empty_client.answers[PNG] = ""
-    empty = run(service(empty_client).enrich(original, tmp_path, 20))
+    empty = run(service(empty_client).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     assert empty.quality.ocr_pages[0].status == "NO_TEXT"
 
 
@@ -421,7 +424,7 @@ def test_daily_budget_counts_every_http_attempt(tmp_path, monkeypatch, limit, ex
     async def go():
         client = client_with(handler, ocr_daily_page_limit=limit)
         try:
-            return await service(client, ocr_daily_page_limit=limit).enrich(pdf_result(), tmp_path, 20)
+            return await service(client, ocr_daily_page_limit=limit).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20)
         finally:
             await client.aclose()
     result = run(go())
@@ -454,7 +457,7 @@ def test_cache_hits_do_not_consume_daily_budget(tmp_path):
     cache = FakeCache()
     ocr = service(FakeClient(), cache, budget=budget)
     cache.stored[ocr._key(PNG)] = "Cached transcript"
-    result = run(ocr.enrich(pdf_result(), tmp_path, 20))
+    result = run(ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     assert result.spans[0].text == "Cached transcript"
     assert budget.try_acquire()
 
@@ -462,7 +465,7 @@ def test_cache_hits_do_not_consume_daily_budget(tmp_path):
 def test_enabled_cache_without_repository_fails_closed(tmp_path):
     write_manifest(tmp_path, {1: [PNG]})
     fake = FakeClient()
-    result = run(service(fake, ocr_persistent_cache_enabled=True).enrich(pdf_result(), tmp_path, 20))
+    result = run(service(fake, ocr_persistent_cache_enabled=True).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     assert fake.calls == []
     assert result.quality.ocr_pages[0].reason == "CACHE_UNAVAILABLE"
 
@@ -471,7 +474,7 @@ def test_disabled_cache_ignores_supplied_repository(tmp_path):
     write_manifest(tmp_path, {1: [PNG]})
     fake = FakeClient()
     cache = FakeCache(fail=True)
-    result = run(service(fake, cache, ocr_persistent_cache_enabled=False).enrich(pdf_result(), tmp_path, 20))
+    result = run(service(fake, cache, ocr_persistent_cache_enabled=False).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
     assert fake.calls == [PNG]
     assert result.quality.ocr_pages[0].status == "COMPLETED"
 
@@ -488,7 +491,7 @@ def test_dedup_requires_exact_entire_lines(tmp_path, existing, transcript, addit
     write_manifest(tmp_path, {2: [PNG]})
     original = pdf_result()
     original.spans[1].text = existing
-    result = run(service(FakeClient({PNG: transcript})).enrich(original, tmp_path, 20))
+    result = run(service(FakeClient({PNG: transcript})).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     assert result.spans[1].text == existing + "\n\n" + addition
 
 
@@ -507,9 +510,9 @@ def test_concurrent_enrich_calls_share_one_semaphore(tmp_path):
                 return "Recovered"
         client = BlockingClient()
         ocr = service(client, ocr_max_concurrency=1)
-        first = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, 20))
+        first = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
         await entered.wait()
-        second = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, 20))
+        second = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
         for _ in range(5):
             await asyncio.sleep(0)
         peak = client.peak
@@ -520,7 +523,6 @@ def test_concurrent_enrich_calls_share_one_semaphore(tmp_path):
 
 
 def test_semaphore_wait_respects_deadline(tmp_path, monkeypatch):
-    import time
     monkeypatch.setattr("app.services.ocr.MIN_BUDGET_SECONDS", 0)
     write_manifest(tmp_path, {1: [PNG]})
     async def go():
@@ -533,7 +535,7 @@ def test_semaphore_wait_respects_deadline(tmp_path, monkeypatch):
                 return "Recovered"
         client = BlockingClient()
         ocr = service(client, ocr_max_concurrency=1)
-        first = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, 20))
+        first = asyncio.create_task(ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + 20))
         await entered.wait()
         try:
             _, outcomes = await asyncio.wait_for(ocr._transcribe({1: [PNG_B]}, time.monotonic() + .02), .5)
@@ -545,8 +547,135 @@ def test_semaphore_wait_respects_deadline(tmp_path, monkeypatch):
     run(go())
 
 
+def test_slide_ocr_decodes_only_largest_images_and_closes_each_one(monkeypatch, tmp_path):
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    for side in (96, 100, 102, 106, 104, 108):
+        picture = io.BytesIO()
+        Image.new("RGB", (side, side)).save(picture, "PNG")
+        picture.seek(0)
+        slide.shapes.add_picture(picture, 0, 0)
+
+    open_image = Image.open
+    decoded = []
+    active = set()
+    peak = 0
+
+    def tracked_open(*args, **kwargs):
+        image = open_image(*args, **kwargs)
+        load, close = image.load, image.close
+
+        def tracked_load():
+            nonlocal peak
+            decoded.append(image.width)
+            active.add(id(image))
+            peak = max(peak, len(active))
+            return load()
+
+        def tracked_close():
+            active.discard(id(image))
+            close()
+
+        image.load = tracked_load
+        image.close = tracked_close
+        return image
+
+    monkeypatch.setattr(Image, "open", tracked_open)
+    monkeypatch.setattr(worker, "_encode_image", lambda image, _: str(image.width).encode())
+    blobs, dropped = worker._slide_images(slide, worker.OcrRender(tmp_path, 1, 144, 100000))
+    assert decoded == [108, 106, 104, 102]
+    assert blobs == [b"108", b"106", b"104", b"102"]
+    assert dropped == 2 and peak == 1 and not active
+
+
+@pytest.mark.parametrize("recognized", [True, False])
+def test_slide_ocr_counts_only_recognized_image_decode_failures(tmp_path, recognized):
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    for side, truncate in ((128, True), (100, False)):
+        picture = io.BytesIO()
+        Image.new("RGB", (side, side)).save(picture, "PNG")
+        blob = picture.getvalue()
+        slide.shapes.add_picture(io.BytesIO(blob[:45] if truncate else blob), 0, 0)
+    source = tmp_path / "slides.pptx"
+    if not recognized:
+        corrupt = slide.shapes[0]
+        corrupt.part.related_part(corrupt._pic.blip_rId)._blob = b"not an image"
+    presentation.save(source)
+    rendered = tmp_path / "ocr"
+    original = worker.extract(source, "PPTX", False, worker.OcrRender(rendered, 1, 144, 100000, (1,)))
+    row, = json.loads((rendered / worker.OCR_MANIFEST).read_text(encoding="utf-8"))["pages"]
+    assert row["dropped_image_count"] == int(recognized)
+    recovered = run(service(FakeClient()).enrich(original, rendered, deadline=time.monotonic() + 20))
+    page, = recovered.quality.ocr_pages
+    assert (page.status, page.reason) == (("FAILED", "RENDER_FAILED") if recognized else ("COMPLETED", None))
+    assert recovered.spans[0].text
+
+
+@pytest.mark.parametrize("slow_stage", ["manifest", "image", "cache"])
+def test_ocr_io_uses_absolute_deadline(tmp_path, monkeypatch, slow_stage):
+    from app.services import ocr as ocr_module
+
+    write_manifest(tmp_path, {1: [PNG], 2: [PNG_B]})
+    clock = [100.0]
+    monkeypatch.setattr(ocr_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    read_text, read_bytes = Path.read_text, Path.read_bytes
+    images_read = []
+
+    def load_manifest(path, *args, **kwargs):
+        if slow_stage == "manifest":
+            clock[0] += 21
+        return read_text(path, *args, **kwargs)
+
+    def load_image(path):
+        images_read.append(path.name)
+        if slow_stage == "image":
+            clock[0] += 21
+        return read_bytes(path)
+
+    class SlowCache(FakeCache):
+        async def get_many(self, keys):
+            if slow_stage == "cache":
+                clock[0] += 21
+            return {key: "Late cached transcript" for key in keys}
+
+    monkeypatch.setattr(type(tmp_path), "read_text", load_manifest)
+    monkeypatch.setattr(type(tmp_path), "read_bytes", load_image)
+    client = FakeClient()
+    result = run(service(client, SlowCache()).enrich(pdf_result(suspected=(1, 2)), tmp_path, deadline=120))
+    assert not client.calls and not result.quality.ocr_units
+    assert all(page.reason == "TIME_BUDGET" for page in result.quality.ocr_pages)
+    assert len(result.quality.ocr_pages) == 2
+    assert len(images_read) == {"manifest": 0, "image": 1, "cache": 2}[slow_stage]
+
+
+def test_stalled_cache_read_is_cancelled_without_paid_work(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.services.ocr.MIN_BUDGET_SECONDS", 0)
+    write_manifest(tmp_path, {1: [PNG]})
+
+    class StalledCache(FakeCache):
+        cancelled = False
+
+        async def get_many(self, keys):
+            try:
+                await asyncio.Future()
+            finally:
+                self.cancelled = True
+
+    cache, client = StalledCache(), FakeClient()
+
+    async def go():
+        return await asyncio.wait_for(
+            service(client, cache).enrich(pdf_result(), tmp_path, deadline=time.monotonic() + .05), 1,
+        )
+
+    result = run(go())
+    page, = result.quality.ocr_pages
+    assert (page.status, page.reason) == ("BUDGET_EXHAUSTED", "TIME_BUDGET")
+    assert cache.cancelled and not client.calls
+
+
 def test_cache_write_timeout_preserves_fresh_text(tmp_path, monkeypatch, caplog):
-    import time
     monkeypatch.setattr("app.services.ocr.MIN_BUDGET_SECONDS", 0)
     write_manifest(tmp_path, {1: [PNG]})
     class StalledCache(FakeCache):
@@ -559,8 +688,7 @@ def test_cache_write_timeout_preserves_fresh_text(tmp_path, monkeypatch, caplog)
     cache = StalledCache()
     async def go():
         ocr = service(FakeClient({PNG: "Fresh transcript"}), cache)
-        transcripts, outcomes = await asyncio.wait_for(ocr._transcribe({1: [PNG]}, time.monotonic() + .02), .5)
-        return ocr._merge(pdf_result(), transcripts, outcomes)
+        return await asyncio.wait_for(ocr.enrich(pdf_result(), tmp_path, deadline=time.monotonic() + .05), 1)
     result = run(go())
     assert result.spans[0].text == "Fresh transcript"
     assert result.quality.ocr_pages[0].status == "COMPLETED"
@@ -578,7 +706,7 @@ def test_dropped_images_preserve_text_but_never_complete(tmp_path, transcript):
     original = pdf_result()
     original.spans[0].text = "Existing heading"
     original.quality.text_units += 1
-    result = run(service(FakeClient({PNG: transcript})).enrich(original, tmp_path, 20))
+    result = run(service(FakeClient({PNG: transcript})).enrich(original, tmp_path, deadline=time.monotonic() + 20))
     page = result.quality.ocr_pages[0]
     assert (page.status, page.reason) == ("FAILED", "RENDER_FAILED")
     assert transcript in result.spans[0].text

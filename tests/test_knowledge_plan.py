@@ -1,4 +1,4 @@
-﻿"""Full-source planning and per-cell evidence boundaries, without paid providers."""
+"""Full-source planning and per-cell evidence boundaries, without paid providers."""
 import asyncio
 import json
 from unittest.mock import AsyncMock
@@ -219,7 +219,8 @@ def test_local_evidence_rejects_many_headings_and_tracks_only_selected_ocr():
                               question_type='MULTIPLE_CHOICE', question_format='APPLYING') for p in (1, 2)]
     result = check_evidence(chunks, items, [1, 2], [OcrPage(position=1, status='PENDING'),
                                                    OcrPage(position=2, status='COMPLETED')])
-    assert [item['status'] for item in result] == ['OCR_INCOMPLETE', 'OK']
+    # A page that only lists numbered titles carries no knowledge, so its pending OCR does not block the slot.
+    assert [item['status'] for item in result] == ['NO_TEXT', 'OK']
     assert check_evidence(chunks, items)[0]['status'] in {'TITLE_ONLY', 'NO_TEXT'}
     assert result[1]['fact_count'] == 4
 
@@ -265,6 +266,27 @@ def planned():
         configs=[{'question_type':'SINGLE_CHOICE','question_format':'KNOWLEDGE','count':1}]*2
         body={'owner_id':str(req.scope.owner_id),'profile_id':req.profile_id,'index_ids':[str(req.index_id)],'query':'Data structures','top_k':8,'question_configs':configs,'plan_items':[{**config,'id':f'cell-{i}','knowledge_title':title,'objective':f'Explain {title}','source_units':[{'kind':'PAGE','position':i+1}]} for i,(config,title) in enumerate(zip(configs,['Stack','Queue']))]}
         yield client,provider,repo,req,body,headers
+
+
+@pytest.mark.parametrize('use_plan', [False, True])
+def test_rag_english_options_do_not_conflict_with_default_language(planned, monkeypatch, use_plan):
+    client, provider, _, _, body, headers = planned
+    prompts = []
+
+    async def refuse(prompt):
+        prompts.append(prompt)
+        return json.dumps({'questions': [], 'unsupported_slots': []})
+
+    monkeypatch.setattr(provider, 'generate_grounded', refuse)
+    if not use_plan:
+        body.pop('plan_items')
+    body['generation_options'] = {'output_language': 'en'}
+    response = client.post('/internal/rag/generate', headers=headers, json=body)
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'RAG_INSUFFICIENT_EVIDENCE'
+    assert len(prompts) == 1
+    assert 'Write every question and option in English.' in prompts[0]
+    assert 'Create Vietnamese' not in prompts[0]
 
 
 @pytest.mark.parametrize('unsupported_slots', [None, [], [{'slot': 2, 'reason': 'INSUFFICIENT_EVIDENCE'}]])

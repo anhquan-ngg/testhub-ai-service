@@ -40,12 +40,14 @@ INDEXING_YIELD_S = 0.25
 PERSISTENT_CACHE_TIMEOUT_S = 2.0
 
 Task = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]
+BatchCheckpoint = Callable[[list[tuple[int, list[float]]]], Awaitable[None]]
 
 @dataclass
 class EmbeddingUsage:
     """Per-call billing evidence; unknown adapters conservatively keep the reservation."""
 
     upstream_started: bool = True
+    batch_started: bool = False
 
 @dataclass
 class _RequestProgress:
@@ -310,10 +312,19 @@ class GoogleEmbeddingProvider:
             self.stats["persistent_errors"] += 1
             logger.warning("embedding_persistent_cache_unavailable op=put")
 
-    async def embed(self, texts: list[str], task: Task, *, usage: EmbeddingUsage | None = None) -> list[list[float]]:
-        """Normalize vectors and optionally report whether any upstream send started."""
+    @property
+    def indexing_batch_width(self) -> int:
+        """Maximum document vectors per send, including a possible zero indexing cap."""
+        cap = self.limiter.background_cap
+        return BATCH_SIZE if cap is None else min(BATCH_SIZE, cap)
+
+    async def embed(
+        self, texts: list[str], task: Task, *, usage: EmbeddingUsage | None = None,
+        checkpoint: BatchCheckpoint | None = None,
+    ) -> list[list[float]]:
+        """Normalize vectors and checkpoint non-final batches by original input position."""
         if usage is not None:
-            usage.upstream_started = False
+            usage.upstream_started = usage.batch_started = False
         if not 1 <= len(texts) <= BATCH_SIZE or any(not s.strip() or len(s.encode()) > MAX_CHUNK_BYTES for s in texts):
             raise RagError("RAG_EMBEDDING_INPUT_INVALID")
         started = self._clock()
@@ -346,17 +357,26 @@ class GoogleEmbeddingProvider:
         try:
             if pending:
                 batch_size = len(pending)
-                if task == "RETRIEVAL_DOCUMENT" and self.limiter.background_cap is not None:
-                    batch_size = min(batch_size, self.limiter.background_cap)
+                if task == "RETRIEVAL_DOCUMENT":
+                    batch_size = min(batch_size, self.indexing_batch_width)
                 if batch_size == 0:
                     self.stats["throttled"] += 1
                     raise RagError("RAG_EMBEDDING_RATE_LIMITED", 503, True)
-                pending_texts = list(pending.values())
+                pending_items = list(pending.items())
                 vectors: list[list[float]] = []
-                for offset in range(0, len(pending_texts), batch_size):
+                for offset in range(0, len(pending_items), batch_size):
+                    if usage is not None:
+                        usage.batch_started = False
+                    batch = pending_items[offset:offset + batch_size]
                     batch_vectors, _ = await self._request(
-                        pending_texts[offset:offset + batch_size], task, usage, progress=progress)
+                        [text for _, text in batch], task, usage, progress=progress)
                     vectors.extend(batch_vectors)
+                    if checkpoint is not None and offset + batch_size < len(pending_items):
+                        available = dict(zip((key for key, _ in batch), batch_vectors, strict=True))
+                        # Flush earlier cache hits too; they may otherwise be evicted before replay.
+                        if offset == 0:
+                            available.update((key, list(vector)) for key, vector in found.items())
+                        await checkpoint([(i, list(available[key])) for i, key in enumerate(keys) if key in available])
                 for key, vector in zip(pending, vectors, strict=True):
                     found[key] = self._cache_put(key, vector)
                 if task == "RETRIEVAL_QUERY" and self._persistent is not None:
@@ -417,7 +437,7 @@ class GoogleEmbeddingProvider:
                                 self.stats["api_items"] += len(texts)
                                 if usage is not None:
                                     # Never refund once a send may have reached the provider, even on retry/cancel.
-                                    usage.upstream_started = True
+                                    usage.upstream_started = usage.batch_started = True
                                 progress.sends += 1
                                 response = await self._send(texts, task)
                                 break

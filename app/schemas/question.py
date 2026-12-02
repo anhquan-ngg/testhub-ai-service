@@ -1,7 +1,7 @@
 """Request and response contracts aligned with TestHub's question model."""
 
 from enum import Enum
-from typing import Annotated, NamedTuple, Self
+from typing import Annotated, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
@@ -76,11 +76,29 @@ class QuestionBlueprint(BaseModel):
         ]
 
 
+class GenerationOptions(BaseModel):
+    """Lecturer style preferences. They shape wording only, never evidence or answer rules."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    teacher_note: str | None = Field(default=None, max_length=500)
+    output_language: Literal["vi", "en"] = "vi"
+    reading_level: Literal["GENERAL", "BASIC", "ACADEMIC"] = "GENERAL"
+
+    @field_validator("teacher_note", mode="before")
+    @classmethod
+    def blank_note(cls, value: object) -> object:
+        """Treat a blank note as absent."""
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
 class GenerateRequest(QuestionBlueprint):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     text: str = Field(min_length=20, max_length=20_000)
     topic: str | None = Field(default=None, min_length=1, max_length=200)
+    generation_options: GenerationOptions | None = None
 
     @field_validator("topic", mode="before")
     @classmethod
@@ -141,6 +159,24 @@ class GeneratedQuestion(RawQuestion):
 
 class GenerateResponse(BaseModel):
     questions: list[GeneratedQuestion]
+
+
+class ReviseRequest(BaseModel):
+    """Rewrite one existing draft; the model may use only the supplied evidence quotes."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    question_text: str = Field(min_length=1, max_length=2_000)
+    options: list[QuestionOption] = Field(min_length=4, max_length=4)
+    question_type: QuestionType = Field(strict=False)
+    action: Literal["EASIER", "HARDER", "NEW_DISTRACTORS", "STANDALONE"]
+    evidence: list[Annotated[str, Field(min_length=1, max_length=600)]] = Field(default_factory=list, max_length=3)
+    generation_options: GenerationOptions | None = None
+
+
+class ReviseResponse(BaseModel):
+    question_text: str
+    options: list[QuestionOption]
 
 
 # A deliberately simple shape for Gemini's structured-output schema. The

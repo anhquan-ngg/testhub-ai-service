@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from app.schemas.document import ExtractionResult, MAX_FILE_BYTES, MAX_RESULT_BYTES, MAX_UNITS, OcrPage
-from app.services.document_parser_worker import OCR_MANIFEST
 
 if TYPE_CHECKING:
     from app.services.ocr import OcrService
@@ -250,10 +249,11 @@ class DocumentParser:
                     pages.update({position: OcrPage(position=position, status="DISABLED", reason="OCR_DISABLED")
                                   for position in ocr_positions})
                     result.quality.ocr_pages = [pages[position] for position in sorted(pages)]
-                elif (ocr_dir / OCR_MANIFEST).is_file():
-                    budget = min(self.ocr_budget_seconds, deadline - time.monotonic() - 3)
-                    if budget > 0:
-                        result = await self.ocr.enrich(result, ocr_dir, budget)
+                else:
+                    now = time.monotonic()
+                    ocr_deadline = min(now + self.ocr_budget_seconds, deadline - 3)
+                    if ocr_deadline > now:
+                        result = await self.ocr.enrich(result, ocr_dir, deadline=ocr_deadline, positions=ocr_positions)
                     else:
                         result.quality.ocr_pages = [
                             OcrPage(position=page.position, status="BUDGET_EXHAUSTED", reason="TIME_BUDGET")

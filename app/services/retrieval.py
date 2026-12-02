@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from app.repositories.windows_pool import SelectorRepository
 from uuid import uuid4
 
-from app.schemas.rag import (EvidenceDiagnostics, EvidenceIssue, IndexCommand, IndexProgress, MAX_CONTEXT_BYTES, PrepareIndexRequest,
+from app.schemas.rag import (BATCH_SIZE, EvidenceDiagnostics, EvidenceIssue, IndexCommand, IndexProgress, MAX_CONTEXT_BYTES, PrepareIndexRequest,
     RetrievedChunk, RetrieveRequest, RetrieveResponse, current_profile)
 from app.services.chunking import chunk_document
 from app.services.embedding import EmbeddingProvider, EmbeddingUsage, GoogleEmbeddingProvider
@@ -64,19 +64,40 @@ class RagService:
     async def step(self, request: IndexCommand) -> IndexProgress:
         self.require_profile(request.profile_id)
         token = uuid4()
-        row, chunks = await self.repository.claim(request, token)
+        provider = self.embedding if isinstance(self.embedding, GoogleEmbeddingProvider) else None
+        width = provider.indexing_batch_width if provider is not None else BATCH_SIZE
+        row, chunks = await self.repository.claim(request, token,
+            **({"attempt_batch_size": width} if 0 < width < BATCH_SIZE else {}))
         if row["status"] == "READY":
             return self.progress(row)
         usage = EmbeddingUsage(upstream_started=bool(chunks))
+        saved: set[int] = set()
+        partial: IndexProgress | None = None
+
+        async def checkpoint(items: list[tuple[int, list[float]]]) -> None:
+            nonlocal partial
+            row = await self.repository.save(request, token, [(chunks[i]["id"], vector) for i, vector in items],
+                                             keep_lease=True)
+            partial = self.progress(row)
+            saved.update(i for i, _ in items)
+
         try:
-            if isinstance(self.embedding, GoogleEmbeddingProvider):
-                vectors = await self.embedding.embed([c["text"] for c in chunks], "RETRIEVAL_DOCUMENT", usage=usage) if chunks else []
+            texts = [c["text"] for c in chunks]
+            if not texts:
+                vectors = []
+            elif provider is not None:
+                vectors = await provider.embed(texts, "RETRIEVAL_DOCUMENT", usage=usage, checkpoint=checkpoint)
             else:
                 # Uninstrumented adapters provide no evidence that an invocation was unsent.
-                vectors = await self.embedding.embed([c["text"] for c in chunks], "RETRIEVAL_DOCUMENT") if chunks else []
+                vectors = await self.embedding.embed(texts, "RETRIEVAL_DOCUMENT")
             return self.progress(await self.repository.save(request, token,
-                [(c["id"], v) for c,v in zip(chunks,vectors, strict=True)],
+                [(c["id"], v) for i, (c, v) in enumerate(zip(chunks, vectors, strict=True)) if i not in saved],
                 **({"refund_attempt": True} if not usage.upstream_started else {})))
+        except RagError as exc:
+            # Report durable progress without turning a sent 429 into a successful delivery.
+            if partial is not None and not usage.batch_started and exc.code == "RAG_EMBEDDING_RATE_LIMITED":
+                return partial
+            raise
         finally:
             try:
                 await asyncio.wait_for(self.repository.release(request.index_id, token,
@@ -115,7 +136,6 @@ class RagService:
 
     async def retrieve_plan(self, request: "GroundedGenerateRequest") -> dict[str, list[RetrievedChunk]]:
         """Embed bounded per-objective queries in batches; never replace missing plan evidence."""
-        from app.schemas.rag import BATCH_SIZE
         self.require_profile(request.profile_id)
         if not request.plan_items:
             raise RagError("RAG_PLAN_INVALID", 422)

@@ -1,6 +1,7 @@
 ﻿"""Disposable parser process. No network, DB, provider calls or source logging."""
 
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 from importlib.metadata import version
@@ -77,17 +78,21 @@ class OcrRender:
 def _encode_image(image: "Image.Image", max_bytes: int) -> bytes | None:
     """Downscale and encode as PNG, falling back to JPEG, until the file fits the byte cap."""
     from PIL import Image
-    image = image.convert("RGB")
-    scale = min(1.0, OCR_MAX_SIDE / max(image.size))
-    for _ in range(4):
-        size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
-        resized = image if size == image.size else image.resize(size, Image.LANCZOS)
-        for fmt, options in (("PNG", {"optimize": True}), ("JPEG", {"quality": 85})):
-            buffer = io.BytesIO()
-            resized.save(buffer, fmt, **options)
-            if buffer.tell() <= max_bytes:
-                return buffer.getvalue()
-        scale *= 0.7
+    with closing(image.convert("RGB")) as rgb:
+        scale = min(1.0, OCR_MAX_SIDE / max(rgb.size))
+        for _ in range(4):
+            size = (max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale)))
+            resized = rgb if size == rgb.size else rgb.resize(size, Image.LANCZOS)
+            try:
+                for fmt, options in (("PNG", {"optimize": True}), ("JPEG", {"quality": 85})):
+                    with io.BytesIO() as buffer:
+                        resized.save(buffer, fmt, **options)
+                        if buffer.tell() <= max_bytes:
+                            return buffer.getvalue()
+            finally:
+                if resized is not rgb:
+                    resized.close()
+            scale *= 0.7
     return None
 
 def _write_candidates(render: OcrRender, candidates: dict[int, list[bytes]],
@@ -162,16 +167,13 @@ def _slide_images(slide: "Slide", render: OcrRender) -> tuple[list[bytes], int]:
     from PIL import Image
     from pptx.oxml.ns import qn
     from pptx.shapes.picture import Picture
-    found: list[tuple[int, "Image.Image"]] = []
+    found: list[tuple[int, bytes]] = []
 
     def add(blob: bytes) -> None:
-        image = Image.open(io.BytesIO(blob))
-        width, height = image.size
-        if min(width, height) < OCR_MIN_IMAGE_SIDE or width * height > OCR_MAX_PIXELS:
-            image.close()
-            return
-        image.load()
-        found.append((width * height, image))
+        with closing(Image.open(io.BytesIO(blob))) as image:
+            width, height = image.size
+        if min(width, height) >= OCR_MIN_IMAGE_SIDE and width * height <= OCR_MAX_PIXELS:
+            found.append((width * height, blob))
 
     def visit(items: object) -> None:
         for shape in items:
@@ -194,17 +196,15 @@ def _slide_images(slide: "Slide", render: OcrRender) -> tuple[list[bytes], int]:
                 continue
     found.sort(key=lambda item: item[0], reverse=True)
     blobs = []
-    try:
-        for _, image in found[:OCR_MAX_IMAGES_PER_SLIDE]:
-            try:
+    for _, blob in found[:OCR_MAX_IMAGES_PER_SLIDE]:
+        try:
+            with closing(Image.open(io.BytesIO(blob))) as image:
+                image.load()
                 encoded = _encode_image(image, render.max_image_bytes)
-            except Exception:
-                continue
-            if encoded:
-                blobs.append(encoded)
-    finally:
-        for _, image in found:
-            image.close()
+        except Exception:
+            continue
+        if encoded:
+            blobs.append(encoded)
     return blobs, len(found) - len(blobs)
 
 

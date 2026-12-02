@@ -1,6 +1,7 @@
 ﻿"""Offline regressions for parser ownership, manifests and hostile containers."""
 
 import asyncio
+import time
 import io
 import json
 from pathlib import Path
@@ -449,7 +450,7 @@ def test_targeted_pptx_manifest_reports_images_dropped_by_limit(tmp_path, backgr
     ocr = service(SimpleNamespace(transcribe=transcribe), cache)
     cache.stored.update({ocr._key((directory / name).read_bytes()): "Recovered image text"
                          for name in row["images"]})
-    recovered = asyncio.run(ocr.enrich(extracted, directory, 20))
+    recovered = asyncio.run(ocr.enrich(extracted, directory, deadline=time.monotonic() + 20))
     transcribe.assert_not_awaited()
     page, = recovered.quality.ocr_pages
     assert (page.status, page.reason) == ("FAILED", "RENDER_FAILED")
@@ -508,7 +509,7 @@ def test_ocr_budget_covers_upload_spawn_and_parse_without_paid_overrun(
         assert (page.status, page.reason) == ("BUDGET_EXHAUSTED", "TIME_BUDGET")
     else:
         ocr.enrich.assert_awaited_once()
-        assert ocr.enrich.await_args.args[2] == expected
+        assert ocr.enrich.await_args.kwargs["deadline"] == clock[0] + expected
 
 class DelayedChild:
     def __init__(self):

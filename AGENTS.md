@@ -25,6 +25,9 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
   (`tests/test_embedding_resilience.py`; mock benchmark in `scripts/benchmark_embedding_mock.py`).
 - Indexing (`RETRIEVAL_DOCUMENT`) is capped to `EMBEDDING_INDEXING_RPM_PERCENT` of the RPM window,
   yields to in-flight queries and has its own concurrency semaphore; queries are never throttled by it.
+  Each successful provider sub-batch is committed under the index lease before another send.
+  A local throttle after durable progress returns `BUILDING`; a sent failure keeps its original
+  error and a later delivery claims only missing vectors. Document checkpoints do not depend on caches.
   Embeddings use `EMBEDDING_GOOGLE_API_KEY` (fallback `GEMINI_API_KEY`) for quota isolation only.
 - The optional L2 cache (`EMBEDDING_PERSISTENT_CACHE_ENABLED`, off by default) stores only sha256 keys
   and query vectors in `rag.embedding_cache` (migration 003, manual); it must fail open and `ready()`
@@ -83,8 +86,11 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
   slot (target 1/3 for single, 2/2 for multiple); the SDK schema requires 4 options.
   Keep the 2-3 correct-option validator for multiple-choice compatibility. Answer
   failures log only slot/type/count metadata, never answer text or provider JSON.
-- Both text-generation.v1 fixtures now use question_configs; keep them identical.
-  RAG OpenAPI was regenerated. ESSAY generation is not supported.
+- Both text-generation.v1 fixtures use question_configs; keep them identical.
+  Legacy text requests also accept optional `generation_options` using the shared
+  style schema. Default to Vietnamese without adding a conflicting language rule
+  when English is selected; wording preferences never relax source or answer rules.
+  ESSAY generation is not supported.
 
 ## Grounded document question generation (2026-10-23)
 

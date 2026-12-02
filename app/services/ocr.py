@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
@@ -175,6 +176,9 @@ def _new_lines(transcript: str, existing: str) -> str:
     known = set(existing.strip().splitlines())
     return "\n".join(line for line in transcript.splitlines() if line.strip() and line not in known).strip()
 
+def _time_budget_outcomes(positions: Iterable[int]) -> dict[int, OcrPage]:
+    return {p: OcrPage(position=p, status="BUDGET_EXHAUSTED", reason="TIME_BUDGET") for p in positions}
+
 class OcrService:
     """Transcribe selected images with bounded cost and explicit per-page outcomes."""
 
@@ -190,63 +194,92 @@ class OcrService:
         head = f"{self._settings.ocr_config_version}|{self._settings.ocr_model}|{PROMPT_VERSION}|".encode()
         return hashlib.sha256(head + blob).hexdigest()
 
-    async def enrich(self, result: ExtractionResult, directory: Path, budget_seconds: float) -> ExtractionResult:
-        """Keep text-layer content intact and report every attempted page, including failures."""
-        pages, dropped = self._read_manifest(result, directory)
+    async def enrich(self, result: ExtractionResult, directory: Path, *, deadline: float,
+                     positions: tuple[int, ...] = ()) -> ExtractionResult:
+        """Keep text-layer content intact and report outcomes within a monotonic deadline."""
+        wanted = [page.position for page in result.quality.ocr_pages
+                  if page.status == "PENDING" and page.position in positions]
+        if time.monotonic() >= deadline:
+            return self._merge(result, {}, _time_budget_outcomes(wanted))
+        entries = self._read_manifest(result, directory)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (entries and remaining < MIN_BUDGET_SECONDS):
+            return self._merge(result, {}, _time_budget_outcomes(
+                (position for position, _, _ in entries) if entries else wanted,
+            ))
+        if not entries:
+            return result
+        try:
+            pages, dropped = self._read_images(directory, entries, deadline)
+        except TimeoutError:
+            return self._merge(result, {}, _time_budget_outcomes(position for position, _, _ in entries))
         if not pages:
             return result
         try:
-            if budget_seconds < MIN_BUDGET_SECONDS:
-                outcomes = {p: OcrPage(position=p, status="BUDGET_EXHAUSTED", reason="TIME_BUDGET") for p in pages}
-                return self._merge(result, {}, outcomes)
-            transcripts, outcomes = await self._transcribe(pages, time.monotonic() + budget_seconds)
+            transcripts, outcomes = await self._transcribe(pages, deadline)
             for position in dropped:
                 if outcomes[position].status in {"COMPLETED", "NO_TEXT"}:
-                    logger.warning("ocr_incomplete_page reason=image_limit_exceeded")
+                    logger.warning("ocr_incomplete_page reason=images_dropped")
                     outcomes[position] = OcrPage(position=position, status="FAILED", reason="RENDER_FAILED")
             return self._merge(result, transcripts, outcomes)
         except Exception as exc:
             logger.warning("ocr_enrich_failed exception_type=%s", type(exc).__name__)
             return self._merge(result, {}, {p: OcrPage(position=p, status="FAILED", reason="PROVIDER_ERROR") for p in pages})
 
-    def _read_manifest(self, result: ExtractionResult, directory: Path) -> tuple[dict[int, list[bytes]], set[int]]:
-        manifest = directory / OCR_MANIFEST
-        if not manifest.is_file():
-            return {}, set()
+    def _read_manifest(self, result: ExtractionResult, directory: Path) -> list[tuple[int, list[str], bool]]:
         try:
-            entries = json.loads(manifest.read_text(encoding="utf-8"))["pages"]
+            entries = json.loads((directory / OCR_MANIFEST).read_text(encoding="utf-8"))["pages"]
         except (ValueError, KeyError, OSError):
-            return {}, set()
+            return []
         positions = {s.position for s in result.spans if s.kind != "NOTES"}
-        ordered = [entry for entry in entries if isinstance(entry, dict) and entry.get("position") in positions]
+        ordered = [(entry["position"], entry.get("images", []), entry.get("dropped_image_count", 0) > 0)
+                   for entry in entries if isinstance(entry, dict) and entry.get("position") in positions]
+        return ordered[:self._settings.ocr_max_pages]
+
+    def _read_images(self, directory: Path, entries: list[tuple[int, list[str], bool]],
+                     deadline: float) -> tuple[dict[int, list[bytes]], set[int]]:
         pages: dict[int, list[bytes]] = {}
         dropped: set[int] = set()
         root = directory.resolve()
-        for entry in ordered[:self._settings.ocr_max_pages]:
+        for position, names, incomplete in entries:
             blobs = []
-            for name in entry.get("images", []):
+            for name in names:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
                 path = (directory / str(name)).resolve()
                 if path.parent == root and path.is_file():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
                     blobs.append(path.read_bytes())
-            if entry.get("dropped_image_count", 0) > 0:
-                dropped.add(entry["position"])
-            if blobs or entry["position"] in dropped:
-                pages[entry["position"]] = blobs
+            if incomplete:
+                dropped.add(position)
+            if blobs or incomplete:
+                pages[position] = blobs
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         return pages, dropped
 
     async def _transcribe(self, pages: dict[int, list[bytes]],
                           deadline: float) -> tuple[dict[int, str], dict[int, OcrPage]]:
         unique = {self._key(blob): blob for blobs in pages.values() for blob in blobs}
+        if time.monotonic() >= deadline:
+            return {}, _time_budget_outcomes(pages)
         cached: dict[str, str] = {}
         if self._settings.ocr_persistent_cache_enabled and self._cache is None:
             return {}, {p: OcrPage(position=p, status="FAILED", reason="CACHE_UNAVAILABLE") for p in pages}
         if self._cache is not None:
+            timeout = asyncio.timeout(max(0, deadline - time.monotonic()))
             try:
-                cached = await self._cache.get_many(list(unique))
+                async with timeout:
+                    cached = await self._cache.get_many(list(unique))
             except Exception as exc:
                 logger.warning("ocr_cache_failure stage=get exception_type=%s", type(exc).__name__)
+                if timeout.expired() or time.monotonic() >= deadline:
+                    return {}, _time_budget_outcomes(pages)
                 # Do not spend again when the configured durable checkpoint is unavailable.
                 return {}, {p: OcrPage(position=p, status="FAILED", reason="CACHE_UNAVAILABLE") for p in pages}
+            if time.monotonic() >= deadline:
+                return {}, _time_budget_outcomes(pages)
         fresh: dict[str, str] = {}
         failures: dict[str, tuple[str, str]] = {}
         async def one(key: str, blob: bytes) -> None:
