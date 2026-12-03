@@ -9,11 +9,11 @@ This is a standalone Python repository, not a Python worker inside the NestJS ap
 ## Key Features
 
 - Generate `SINGLE_CHOICE` and `MULTIPLE_CHOICE` questions with ordered cognitive-level slots and four distinct options. Text requests default to Vietnamese and can opt into English.
-- `NEW_DISTRACTORS` preserves the original question stem and exact correct option texts, including drafts with three correct choices. Revisions that change the stem or correct options are rejected.
+- Draft revision uses the configured generation provider even with RAG disabled. All actions validate the original answer count and request the same count in the prompt. `NEW_DISTRACTORS` preserves the exact stem and correct option texts; quality or language preferences apply only to the incorrect options.
 - Select Gemini or an OpenAI-compatible 9Router generation adapter; optionally fall back from 9Router to Gemini for eligible availability failures only.
 - Extract PDF pages and PPTX slides/optional notes with original positions, hashes, text offsets, and per-unit diagnostics. Explicit, plan-targeted supplemental vision OCR is optional; ordinary extraction never calls it.
 - Index and retrieve owner-scoped document chunks using Google embeddings and PostgreSQL/pgvector.
-- Propose source-wide knowledge outlines for backend-owned plans and generate against frozen plan slots, source units, and objectives. Standalone summary/reference labels and heading-less agendas do not widen topic scope; numbered agenda headings still propose topics. Outline-only dividers and excluded pages with chapter or section markers can stop scope expansion without being borrowed as evidence. Excluded pages without structural markers do not stop expansion. Numbered algorithm steps with substantive facts are not dividers. Objective mismatch checks require evidence of a shared language, not just accented names.
+- Propose source-wide knowledge outlines for backend-owned plans and generate against frozen plan slots, source units, and objectives. Standalone summary/reference labels and heading-less agendas do not widen topic scope; numbered agenda headings still propose topics. Outline-only dividers and excluded pages with chapter or section markers can stop scope expansion without being borrowed as evidence. Excluded pages without structural markers do not stop expansion. Numbered algorithm steps and short term definitions are not dividers. Objective mismatch checks require evidence of a shared language, not just accented names.
 - Validate citations, counts, answers, and complete-batch output. Valid evidence refusals return a distinct domain error rather than partial questions.
 
 ## Technology Stack
@@ -163,18 +163,21 @@ Use an operator-approved local database. These examples use host `127.0.0.1`, da
 
 1. A DBA applies [000_bootstrap.sql](migrations/000_bootstrap.sql). It enables pgvector in `public`, creates/checks the restricted AI login and schema ownership, and fails rather than silently weakening unsafe existing roles/schema. The bootstrap runs atomically with `ON_ERROR_STOP`; an existing pgvector installation outside `public` is rejected without relocation, and failed checks roll back the bootstrap changes.
 2. Set the AI role password interactively; do not embed it in SQL files or shell history.
-3. Apply migrations 001 and 002 as the restricted role, then configure `RAG_DATABASE_URL` and `RAG_ENABLED=true`.
+3. Apply migrations 001, 002 and 005 as the restricted role, then configure `RAG_DATABASE_URL` and `RAG_ENABLED=true`.
 
 ```powershell
 psql -h 127.0.0.1 -U postgres -d testhub -v ON_ERROR_STOP=1 -f migrations\000_bootstrap.sql
 psql -h 127.0.0.1 -U postgres -d testhub -c '\password testhub_ai'
 psql -h 127.0.0.1 -U testhub_ai -d testhub -v ON_ERROR_STOP=1 -f migrations\001_rag.sql
 psql -h 127.0.0.1 -U testhub_ai -d testhub -v ON_ERROR_STOP=1 -f migrations\002_optional_document_chapter.sql
+psql -h 127.0.0.1 -U testhub_ai -d testhub -v ON_ERROR_STOP=1 -f migrations\005_index_attempt_ceiling.sql
 # Optional: durable query-embedding cache (only with EMBEDDING_PERSISTENT_CACHE_ENABLED=true)
 psql -h 127.0.0.1 -U testhub_ai -d testhub -v ON_ERROR_STOP=1 -f migrations\003_embedding_cache.sql
 ```
 
-Migrations are manual, not startup tasks, and separate from NestJS Prisma migrations. Readiness requires both migration versions and nullable `chapter_id` for topic-owned documents. The AI role owns only technical `rag` data; do not grant it business-table access. The profile endpoint alone does not verify the database schema.
+Migrations are manual, not startup tasks, and separate from NestJS Prisma migrations. Readiness requires versions 001, 002 and 005, nullable `chapter_id` for topic-owned documents, and the `attempt_ceiling` column. The optional cache migrations 003 and 004 are not required for RAG readiness. The AI role owns only technical `rag` data; do not grant it business-table access. The profile endpoint alone does not verify the database schema.
+
+On upgrade, apply 005 before deploying the new RAG service. The migration keeps existing indexes, leases and consumed attempts. Historical batch widths were not stored: keep the existing indexing settings during rollout, replace all old replicas before increasing the batch width, and let each in-progress index record its ceiling with a successful claim at the old width before increasing it. A claim preserves the largest ceiling previously recorded for that index; increasing the width does not reset consumed attempts or add retry budget.
 
 ## Common Commands
 
@@ -250,7 +253,7 @@ The backend owner action `POST /question-generation-plans/:id/ocr` creates a new
 
 `quality.ocr_candidate_units` includes all detected thin image-bearing pages, not just the global 30 thinnest. `quality.ocr_pages` records `PENDING`, `COMPLETED`, `NO_TEXT`, `FAILED`, `BUDGET_EXHAUSTED`, or `DISABLED`, with an optional/nullable reason. `ocr_units` lists pages with additional text actually merged, not all completed attempts. `COMPLETED/NO_ADDITIONAL_TEXT` means the provider repeated existing content; `NO_TEXT` means the images yielded none. Slide OCR includes inherited slide/layout/master background images (including theme references), honoring an explicit local background. Slide OCR selects up to four of the largest eligible images from their dimensions before decoding, then processes them one at a time. If eligible images exceed the cap or a recognized eligible image cannot be decoded, the processed text is retained but the slide remains `FAILED/RENDER_FAILED`, never `COMPLETED`. Merging removes exact duplicate whole lines only, preserving meaningful operators such as `x = 1` versus `x > 1`. `EXTRACTED` alone still does not certify full image coverage. Backend checkpoints preserve successful pages between deliveries; failed/disabled/time/daily-budget outcomes stop visibly instead of unlimited automatic retries.
 
-OCR shares the extraction deadline, including upload, worker startup and parsing time. Before reading the OCR manifest, set one absolute deadline from `min(OCR_TIME_BUDGET_MS / 1000, remaining parser seconds - 3)`. The same deadline covers manifest and image reads, cache reads and writes, and provider calls. No OCR starts when the remaining budget is nonpositive; pending requested pages report `BUDGET_EXHAUSTED/TIME_BUDGET`. The OCR concurrency semaphore is shared by all extractions in the process. Cache writes are bounded by the remaining budget; a write timeout keeps the fresh transcript instead of losing it to the outer parser timeout.
+OCR shares the extraction deadline, including upload, worker startup and parsing time. Before reading the OCR manifest, set one absolute deadline from `min(OCR_TIME_BUDGET_MS / 1000, remaining parser seconds - 3)`. The same deadline covers manifest and image reads, cache reads and writes, and provider calls. No OCR starts when the remaining budget is nonpositive; pending requested pages (or all pending pages when no positions are specified) report `BUDGET_EXHAUSTED/TIME_BUDGET`. The OCR concurrency semaphore is shared by all extractions in the process. Cache writes are bounded by the remaining budget; a write timeout keeps the fresh transcript instead of losing it to the outer parser timeout.
 
 Operator setup (manual; do not apply to a shared/live database without review):
 
@@ -260,7 +263,7 @@ Operator setup (manual; do not apply to a shared/live database without review):
 4. Install the existing requirements in both development and production environments (`tzdata` is included), deliberately restart/reload the services/workers, then request supplemental OCR from the teacher's plan UI. No real OCR or migrations are performed by offline tests.
 5. Inspect page outcomes, resolve failures/budget/configuration issues if needed, then explicitly create a new plan against the derived version. Extraction and indexing precede that new plan. Old failed batches and their evidence remain immutable; they are never automatically revived.
 
-The local `/internal/rag/evidence-check` uses no generation or embedding call. It requires every selected source unit, detects unresolved selected OCR, deduplicates factual statements, rejects heading/TOC-only text and checks increasing depth for cognition and multi-answer questions. It returns `OK`, `THIN_TEXT`, `NO_TEXT`, `TITLE_ONLY`, `OCR_INCOMPLETE`, `INSUFFICIENT_DEPTH`, or `SOURCE_MISSING`, with `body_chars`, `unit_count`, `substantive_chars`, and `fact_count`. Backend approval rejects every non-OK row and fails closed when the checker is unavailable or malformed. This conservative local heuristic is not a semantic guarantee: a grounded generation request can still refuse insufficient evidence.
+The local `/internal/rag/evidence-check` uses no generation or embedding call. A selected page or slide with pending OCR blocks approval even if its text layer looks like an outline or summary. The check requires every selected source unit, detects unresolved selected OCR, deduplicates factual statements, rejects heading/TOC-only text and checks increasing depth for cognition and multi-answer questions. It returns `OK`, `THIN_TEXT`, `NO_TEXT`, `TITLE_ONLY`, `OCR_INCOMPLETE`, `INSUFFICIENT_DEPTH`, or `SOURCE_MISSING`, with `body_chars`, `unit_count`, `substantive_chars`, and `fact_count`. Backend approval rejects every non-OK row and fails closed when the checker is unavailable or malformed. This conservative local heuristic is not a semantic guarantee: a grounded generation request can still refuse insufficient evidence.
 
 ### RAG and generation contracts
 
@@ -352,7 +355,7 @@ Inside a container, `127.0.0.1` refers to the container, not host PostgreSQL or 
 | --- | --- |
 | Internal 401 or auth-unavailable 503 | Compare the two service token settings, header presence, visible-ASCII/length requirements, environment-file loading, and restart state. Do not log tokens. |
 | Startup configuration error | Check exact lowercase booleans, numeric bounds, URL shape, selected provider credentials, and grounded/generation timeout relationship. |
-| `/health` succeeds but RAG fails | Health is process-only. Check `/ready`, RAG flags, pgvector, restricted role, migrations 001/002, database access, and Google credentials. Readiness does not call providers. |
+| `/health` succeeds but RAG fails | Health is process-only. Check `/ready`, RAG flags, pgvector, restricted role, migrations 001/002/005, database access, and Google credentials. Readiness does not call providers. |
 | Topic-owned indexing fails with a non-null chapter constraint | Apply approved migration 002; do not patch generated business schemas or remove scope checks. |
 | HTTP 422 from RAG | Inspect the sanitized response code: input validation can be `RAG_INPUT_INVALID`; valid empty/refusal output can be `RAG_INSUFFICIENT_EVIDENCE`. A status/access-log line alone is insufficient. Reduce unsupported slots or improve source context after reviewing diagnostics. |
 | HTTP 502 / invalid structured output | Check model JSON/schema support, output-token budget, counts, answer flags, and citation validity. Switching response format does not disable validation. |

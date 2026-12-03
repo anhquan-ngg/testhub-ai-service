@@ -132,6 +132,133 @@
         ]
       }
     },
+    "/internal/rag/revise": {
+      "post": {
+        "tags": [
+          "rag"
+        ],
+        "summary": "Revise",
+        "description": "Rewrite one draft using its text and supplied quotes, without index access.",
+        "operationId": "revise_internal_rag_revise_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviseResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Internal token missing or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Authorized source scope unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request body intake timed out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Profile, index or lease conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Actual request body byte limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, source or insufficient context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Invalid provider output or provider configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Capacity, authentication configuration, storage or provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "RAG or generation deadline exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "InternalToken": []
+          }
+        ]
+      }
+    },
     "/internal/rag/outline": {
       "post": {
         "tags": [
@@ -2472,6 +2599,89 @@
           "similarity"
         ],
         "title": "RetrievedChunk"
+      },
+      "ReviseRequest": {
+        "properties": {
+          "question_text": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question Text"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionOption"
+            },
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Options"
+          },
+          "question_type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "EASIER",
+              "HARDER",
+              "NEW_DISTRACTORS",
+              "STANDALONE"
+            ],
+            "title": "Action"
+          },
+          "evidence": {
+            "items": {
+              "type": "string",
+              "maxLength": 600,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 3,
+            "title": "Evidence"
+          },
+          "generation_options": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GenerationOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "question_text",
+          "options",
+          "question_type",
+          "action"
+        ],
+        "title": "ReviseRequest",
+        "description": "Rewrite one existing draft; the model may use only the supplied evidence quotes."
+      },
+      "ReviseResponse": {
+        "properties": {
+          "question_text": {
+            "type": "string",
+            "title": "Question Text"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionOption"
+            },
+            "type": "array",
+            "title": "Options"
+          }
+        },
+        "type": "object",
+        "required": [
+          "question_text",
+          "options"
+        ],
+        "title": "ReviseResponse"
       },
       "SourceCitation": {
         "properties": {

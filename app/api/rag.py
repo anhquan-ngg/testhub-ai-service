@@ -5,7 +5,8 @@ import logging
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from app.api.dependencies import require_internal_token
+from app.api.dependencies import get_generator, require_internal_token
+from app.services.question_generator import QuestionGenerator
 from app.schemas.rag import (IndexCommand, IndexProfile, IndexProgress, PrepareIndexRequest,
     RetrieveRequest, RetrieveResponse, RagErrorResponse)
 from app.services.rag_errors import RagError
@@ -54,9 +55,9 @@ async def generate(input: GroundedGenerateRequest,service: GroundedGeneration = 
 
 
 @router.post("/revise", response_model=ReviseResponse)
-async def revise(input: ReviseRequest, service: GroundedGeneration = Depends(get_grounded)) -> ReviseResponse:
-    """Rewrite one draft (easier, harder, new distractors, standalone stem) from supplied quotes only."""
-    return await service.generator.revise(input)
+async def revise(input: ReviseRequest, generator: QuestionGenerator = Depends(get_generator)) -> ReviseResponse:
+    """Rewrite one draft using its text and supplied quotes, without index access."""
+    return await generator.revise(input)
 
 @router.post("/outline", response_model=OutlineResponse)
 async def outline(input: OutlineRequest, service: RagService = Depends(get_rag)) -> OutlineResponse:

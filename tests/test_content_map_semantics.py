@@ -222,15 +222,18 @@ def test_excerpt_is_bounded_original_source_and_deterministic_across_chunk_order
     assert result == evidence(text)
 
 
-def test_divider_page_pending_ocr_does_not_block_a_slot_with_readable_content():
+@pytest.mark.parametrize("divider", [
+    "2. Normal Forms\n2.1. Introduction\n2.2. 1st Normal Form\n2.3. 2nd Normal Form\n13",
+    "Summary\nNormal forms",
+])
+def test_pending_ocr_blocks_even_on_noncontent_pages_with_readable_evidence(divider):
     from app.schemas.document import OcrPage
-    divider = "2. Normal Forms\n2.1. Introduction\n2.2. 1st Normal Form\n2.3. 2nd Normal Form\n13"
     chunks = pages_chunks({1: divider, 2: "2.1. Introduction\n" + PROSE})
     item = EvidenceCheckItem(id="row", source_units=[{"kind": "PAGE", "position": 1}, {"kind": "PAGE", "position": 2}])
     waiting = [OcrPage(position=1, status="PENDING")]
     result = check_evidence(chunks, [item], [1], waiting)[0]
-    assert result["status"] == "OK"
-    assert result["reason"] in {"SUFFICIENT_LOCAL_EVIDENCE", "SUFFICIENT_LOCAL_EVIDENCE_PENDING_OCR"}
+    assert (result["status"], result["reason"]) == ("OCR_INCOMPLETE", "OCR_NOT_FINISHED")
+    assert check_evidence(chunks, [item], [1], [OcrPage(position=1, status="NO_TEXT")])[0]["status"] == "OK"
 
 
 def test_pending_ocr_on_a_content_page_still_blocks_when_readable_text_is_not_enough():
@@ -269,6 +272,8 @@ def test_divider_detection_requires_outline_only_content():
     assert divider_page("3. Normalization\n3.1. Properties\n3.2. An algorithm\n3.3. Examples\n18")
     assert not divider_page("2.1. Introduction\n" + PROSE)
     assert not divider_page("1. Only one heading")
+    assert divider_page("1. TCP\n2. UDP\n3. IP")
+    assert not divider_page("1. TCP: reliable byte stream\n2. UDP: best effort delivery\n3. IP: packet routing")
 
 
 def test_numbered_algorithm_steps_are_not_a_divider():

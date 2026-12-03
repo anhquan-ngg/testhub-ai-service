@@ -73,6 +73,18 @@ def test_text_generation_uses_english_style_without_relaxing_source_or_answers()
     assert "unsupported_slots" not in prompt
 
 
+@pytest.mark.parametrize("action", ["EASIER", "HARDER", "STANDALONE", "NEW_DISTRACTORS"])
+def test_revision_asks_to_preserve_three_correct_options(action):
+    request = ReviseRequest.model_validate({
+        **DRAFT, "question_type": "MULTIPLE_CHOICE", "action": action,
+        "options": [{**option, "isCorrect": index < 3} for index, option in enumerate(DRAFT["options"])],
+        "generation_options": {"output_language": "en", "reading_level": "BASIC"},
+    })
+    prompt = build_revise_prompt(request)
+    assert "exactly 3 option(s) with isCorrect true" in prompt
+    assert "Apply those rules only to fields the action allows you to edit." in prompt
+
+
 @pytest.mark.parametrize("evidence", [[], ["A cell contains one and only one value."]])
 def test_revise_returns_validated_single_question(evidence: list[str]) -> None:
     revised = {"question_text": "Quy tắc nào của dạng chuẩn 1 (1NF)?", "options": [
