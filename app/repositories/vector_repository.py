@@ -34,13 +34,17 @@ class VectorRepository:
         await self.pool.close(timeout=5)
 
     async def ready(self) -> bool:
-        """Require both migrations and the nullable chapter column used by topic-owned sources."""
+        """Require the core schema, nullable chapter, and persisted retry ceiling."""
         async with self.pool.connection() as db:
             row = await (await db.execute("""SELECT
-                (SELECT count(*) FROM rag.schema_migrations WHERE version IN (1,2))=2
+                (SELECT count(*) FROM rag.schema_migrations WHERE version IN (1,2,5))=3
                 AND EXISTS (SELECT 1 FROM information_schema.columns
                     WHERE table_schema='rag' AND table_name='document_indexes'
-                    AND column_name='chapter_id' AND is_nullable='YES') AS ready""")).fetchone()
+                    AND column_name='chapter_id' AND is_nullable='YES')
+                AND EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='rag' AND table_name='document_indexes'
+                    AND column_name='attempt_ceiling' AND data_type='integer'
+                    AND is_nullable='NO' AND column_default IS NOT NULL) AS ready""")).fetchone()
             return bool(row and row["ready"])
 
     @staticmethod
@@ -97,12 +101,14 @@ class VectorRepository:
             busy = await (await db.execute("SELECT 1 FROM rag.document_indexes WHERE id=%s AND lease_expires_at>clock_timestamp()", (command.index_id,))).fetchone()
             if busy:
                 raise RagError("RAG_INDEX_BUSY", 503, True)
-            # Successful partial sends can require more deliveries at low indexing RPM caps.
-            if row["attempt_count"] >= 3 * ((row["chunk_count"] + attempt_batch_size - 1) // attempt_batch_size):
+            # Freeze the highest budget seen so faster replicas cannot strand partial work.
+            configured_ceiling = 3 * ((row["chunk_count"] + attempt_batch_size - 1) // attempt_batch_size)
+            ceiling = max(row["attempt_ceiling"], configured_ceiling)
+            if row["attempt_count"] >= ceiling:
                 raise RagError("RAG_RETRY_EXHAUSTED", 409)
             await db.execute("""UPDATE rag.document_indexes SET lease_token=%s,
-                lease_expires_at=clock_timestamp()+interval '50 seconds',attempt_count=attempt_count+1
-                WHERE id=%s""", (token, command.index_id))
+                lease_expires_at=clock_timestamp()+interval '50 seconds',attempt_count=attempt_count+1,
+                attempt_ceiling=%s WHERE id=%s""", (token, ceiling, command.index_id))
             chunks = await (await db.execute("""SELECT id,text FROM rag.chunks WHERE index_id=%s
                 AND embedding IS NULL ORDER BY ordinal LIMIT %s""", (command.index_id, BATCH_SIZE))).fetchall()
             return row, chunks

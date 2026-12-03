@@ -196,23 +196,23 @@ class OcrService:
 
     async def enrich(self, result: ExtractionResult, directory: Path, *, deadline: float,
                      positions: tuple[int, ...] = ()) -> ExtractionResult:
-        """Keep text-layer content intact and report outcomes within a monotonic deadline."""
+        """Keep text intact; on deadline, mark pending pages in scope (all if positions is empty)."""
         wanted = [page.position for page in result.quality.ocr_pages
-                  if page.status == "PENDING" and page.position in positions]
+                  if page.status == "PENDING" and (not positions or page.position in positions)]
         if time.monotonic() >= deadline:
             return self._merge(result, {}, _time_budget_outcomes(wanted))
         entries = self._read_manifest(result, directory)
+        affected = set(wanted) | {position for position, _, _ in entries
+                                  if not positions or position in positions}
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (entries and remaining < MIN_BUDGET_SECONDS):
-            return self._merge(result, {}, _time_budget_outcomes(
-                (position for position, _, _ in entries) if entries else wanted,
-            ))
+            return self._merge(result, {}, _time_budget_outcomes(affected))
         if not entries:
             return result
         try:
             pages, dropped = self._read_images(directory, entries, deadline)
         except TimeoutError:
-            return self._merge(result, {}, _time_budget_outcomes(position for position, _, _ in entries))
+            return self._merge(result, {}, _time_budget_outcomes(affected))
         if not pages:
             return result
         try:

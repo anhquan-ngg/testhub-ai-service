@@ -173,6 +173,11 @@ class ReviseRequest(BaseModel):
     evidence: list[Annotated[str, Field(min_length=1, max_length=600)]] = Field(default_factory=list, max_length=3)
     generation_options: GenerationOptions | None = None
 
+    @model_validator(mode="after")
+    def validate_answers(self) -> Self:
+        if not answers_match(self.question_type, self.options):
+            raise ValueError("Draft answers do not match the question type")
+        return self
 
 class ReviseResponse(BaseModel):
     question_text: str

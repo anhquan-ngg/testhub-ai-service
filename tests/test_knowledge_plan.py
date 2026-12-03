@@ -219,8 +219,7 @@ def test_local_evidence_rejects_many_headings_and_tracks_only_selected_ocr():
                               question_type='MULTIPLE_CHOICE', question_format='APPLYING') for p in (1, 2)]
     result = check_evidence(chunks, items, [1, 2], [OcrPage(position=1, status='PENDING'),
                                                    OcrPage(position=2, status='COMPLETED')])
-    # A page that only lists numbered titles carries no knowledge, so its pending OCR does not block the slot.
-    assert [item['status'] for item in result] == ['NO_TEXT', 'OK']
+    assert [item['status'] for item in result] == ['OCR_INCOMPLETE', 'OK']
     assert check_evidence(chunks, items)[0]['status'] in {'TITLE_ONLY', 'NO_TEXT'}
     assert result[1]['fact_count'] == 4
 

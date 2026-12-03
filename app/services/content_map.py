@@ -83,7 +83,7 @@ def divider_page(text: str) -> bool:
     """True for a page that only lists numbered sub-sections (a chapter divider/agenda), with no prose.
 
     Such a page carries no knowledge of its own: every line is a numbered heading, a bullet title or a page
-    number. It is never borrowed as evidence for a neighbouring topic and never blocks a slot on OCR.
+    number. It is never borrowed as evidence for a neighbouring topic.
     """
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
@@ -94,7 +94,7 @@ def divider_page(text: str) -> bool:
     headings = [line for line in body if outline.match(line) and not table_row(line)]
     # Numbered factual steps can also match the outline pattern.
     return (len(headings) >= 3 and headings == body
-            and not any(CHAPTER.match(line) for line in body)
+            and not any(CHAPTER.match(line) or re.search(r"\S[:\uff1a]\s+\S", line) for line in body)
             and not substantive_facts(text))
 
 def table_row(line: str) -> bool:
@@ -530,10 +530,10 @@ def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[in
         needed_facts, needed_chars = thresholds[item.question_format]
         if item.question_type == "MULTIPLE_CHOICE":
             needed_facts, needed_chars = max(2, needed_facts), max(200, needed_chars)
-        # Dividers, agendas and title/closing pages carry no knowledge, so their pending OCR never blocks a slot.
-        waiting = [unit for unit in units
-                   if unit[1] in tracked and pages.get(unit[1]) not in {"COMPLETED", "NO_TEXT"}
-                   and not (unit in texts and (divider_page(texts[unit]) or page_role(texts[unit]) != "CONTENT"))]
+        # OCR evidence belongs to the rendered page or slide, not its speaker notes.
+        waiting = [unit for unit in units if unit[0] != "NOTES"
+                   and unit[1] in tracked and pages.get(unit[1]) not in {"COMPLETED", "NO_TEXT"}]
+        pending = any(pages.get(position) in {None, "PENDING"} for _, position in waiting)
         scoped_text = "\n".join(texts[unit] for unit in sorted(found, key=lambda value: (value[1], value[0])))
         title, objective = getattr(item, "knowledge_title", None), getattr(item, "objective", None)
         sufficient = False
@@ -541,7 +541,7 @@ def check_evidence(chunks: list[dict], items: list, ocr_candidate_units: list[in
             # Readable pages that already meet the level's depth are enough; otherwise OCR may still add facts.
             sufficient = (len(found) == len(units) and len(facts) >= needed_facts and substantive >= needed_chars
                           and substantive >= 100)
-        incomplete = bool(waiting) and not sufficient
+        incomplete = pending or (bool(waiting) and not sufficient)
         if incomplete:
             status, reason = "OCR_INCOMPLETE", "OCR_NOT_FINISHED"
         elif len(found) != len(units):
