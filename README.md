@@ -9,7 +9,7 @@ This is a standalone Python repository, not a Python worker inside the NestJS ap
 ## Key Features
 
 - Generate `SINGLE_CHOICE` and `MULTIPLE_CHOICE` questions with ordered cognitive-level slots and four distinct options. Text requests default to Vietnamese and can opt into English.
-- Draft revision uses the configured generation provider even with RAG disabled. All actions validate the original answer count and request the same count in the prompt. `NEW_DISTRACTORS` preserves the exact stem and correct option texts; quality or language preferences apply only to the incorrect options.
+- Draft revision uses the configured generation provider even with RAG disabled. All actions validate the original answer count and reject provider revisions that change it. `NEW_DISTRACTORS` preserves the exact stem and correct option texts; quality or language preferences apply only to the incorrect options.
 - Select Gemini or an OpenAI-compatible 9Router generation adapter; optionally fall back from 9Router to Gemini for eligible availability failures only.
 - Extract PDF pages and PPTX slides/optional notes with original positions, hashes, text offsets, and per-unit diagnostics. Explicit, plan-targeted supplemental vision OCR is optional; ordinary extraction never calls it.
 - Index and retrieve owner-scoped document chunks using Google embeddings and PostgreSQL/pgvector.

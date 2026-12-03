@@ -137,6 +137,31 @@ def test_new_distractors_preserves_validated_stem_and_correct_options(correct, c
         assert result.model_dump() == {"question_text": stem, "options": options}
 
 
+@pytest.mark.parametrize("action", ["EASIER", "HARDER", "STANDALONE"])
+@pytest.mark.parametrize("correct", [2, 3])
+def test_revision_keeps_the_original_number_of_correct_options(action: str, correct: int) -> None:
+    request = ReviseRequest.model_validate({
+        "question_text": "Which statements are true?",
+        "options": [{"text": f"Option {i}", "isCorrect": i < 3} for i in range(4)],
+        "question_type": "MULTIPLE_CHOICE", "action": action,
+    })
+    revised = {
+        "question_text": "Which of the following statements hold?",
+        "options": [{"text": f"Revised option {i}", "isCorrect": i < correct} for i in range(4)],
+    }
+
+    class Provider:
+        async def generate(self, prompt: str) -> str:
+            return json.dumps({"questions": [revised]})
+
+    generator = QuestionGenerator(Provider())
+    if correct == 2:
+        with pytest.raises(InvalidQuestionsError):
+            asyncio.run(generator.revise(request))
+    else:
+        assert asyncio.run(generator.revise(request)).model_dump() == revised
+
+
 @pytest.mark.parametrize("flags", [[False] * 4, [True, True, False, False]])
 def test_revise_rejects_wrong_correct_option_count(flags: list[bool]) -> None:
     bad = {"question_text": "Câu hỏi?", "options": [

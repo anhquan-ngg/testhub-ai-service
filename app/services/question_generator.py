@@ -231,6 +231,11 @@ class QuestionGenerator:
         ):
             logger.warning("generation_invalid_output reason=revise_distractors_changed_answer")
             raise InvalidQuestionsError("Distractor revision changed the stem or correct options")
+        if sum(option.isCorrect for option in question.options) != sum(
+            option.isCorrect for option in request.options
+        ):
+            logger.warning("generation_invalid_output reason=revise_answer_count")
+            raise InvalidQuestionsError("Revision changed the number of correct options")
         return ReviseResponse(question_text=question.question_text, options=question.options)
 
     async def generate_grounded(self, request: GroundedGenerateRequest, context: RetrieveResponse) -> GroundedGenerateResponse:
