@@ -45,6 +45,24 @@ def build_contract_app() -> FastAPI:
     )
 
 
+def test_revise_uses_shared_provider_without_rag_and_validates_draft() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    draft = fixture["internal_response"]["questions"][0]
+    body = {key: draft[key] for key in ("question_text", "options", "question_type")}
+    body["action"] = "STANDALONE"
+    headers = {"X-Internal-Token": TEST_TOKEN}
+    with TestClient(build_contract_app()) as client:
+        assert client.app.state.grounded_generator is None
+        assert client.post("/internal/rag/revise", json=body).status_code == 401
+        response = client.post("/internal/rag/revise", json=body, headers=headers)
+        assert response.status_code == 200
+        assert response.json() == {key: draft[key] for key in ("question_text", "options")}
+        invalid = {**body, "options": [{**option, "isCorrect": False} for option in draft["options"]]}
+        response = client.post("/internal/rag/revise", json=invalid, headers=headers)
+        assert response.status_code == 422
+        assert response.json() == {"detail": {"code": "RAG_INPUT_INVALID", "retryable": False}}
+
+
 def test_versioned_nestjs_contract() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     assert fixture["version"] == "text-generation.v1"

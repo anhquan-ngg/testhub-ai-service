@@ -12,7 +12,7 @@ from pptx import Presentation
 
 from app.config import Settings
 from app.repositories.ocr_cache import RepositoryOcrCache
-from app.schemas.document import ExtractionQuality, ExtractionResult, SourceSpan
+from app.schemas.document import ExtractionQuality, ExtractionResult, OcrPage, SourceSpan
 from app.services import document_parser_worker as worker
 from app.services.document_parser import DocumentParser
 from app.services.ocr import NO_TEXT, OcrClient, OcrDailyBudget, OcrError, OcrService
@@ -610,6 +610,20 @@ def test_slide_ocr_counts_only_recognized_image_decode_failures(tmp_path, recogn
     page, = recovered.quality.ocr_pages
     assert (page.status, page.reason) == (("FAILED", "RENDER_FAILED") if recognized else ("COMPLETED", None))
     assert recovered.spans[0].text
+
+
+@pytest.mark.parametrize("positions, exhausted", [((), {1, 2}), ((2,), {2})])
+def test_expired_deadline_marks_pending_pages_in_scope(tmp_path, positions, exhausted):
+    base = pdf_result(suspected=(1, 2))
+    base.quality.ocr_pages = [OcrPage(position=1, status="PENDING"),
+                              OcrPage(position=2, status="PENDING"),
+                              OcrPage(position=3, status="NO_TEXT")]
+    client = FakeClient()
+    result = run(service(client).enrich(base, tmp_path, deadline=time.monotonic() - 1, positions=positions))
+    assert {page.position for page in result.quality.ocr_pages
+            if (page.status, page.reason) == ("BUDGET_EXHAUSTED", "TIME_BUDGET")} == exhausted
+    assert result.quality.ocr_pages[-1].status == "NO_TEXT"
+    assert not client.calls
 
 
 @pytest.mark.parametrize("slow_stage", ["manifest", "image", "cache"])

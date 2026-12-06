@@ -73,6 +73,18 @@ def test_text_generation_uses_english_style_without_relaxing_source_or_answers()
     assert "unsupported_slots" not in prompt
 
 
+@pytest.mark.parametrize("action", ["EASIER", "HARDER", "STANDALONE", "NEW_DISTRACTORS"])
+def test_revision_asks_to_preserve_three_correct_options(action):
+    request = ReviseRequest.model_validate({
+        **DRAFT, "question_type": "MULTIPLE_CHOICE", "action": action,
+        "options": [{**option, "isCorrect": index < 3} for index, option in enumerate(DRAFT["options"])],
+        "generation_options": {"output_language": "en", "reading_level": "BASIC"},
+    })
+    prompt = build_revise_prompt(request)
+    assert "exactly 3 option(s) with isCorrect true" in prompt
+    assert "Apply those rules only to fields the action allows you to edit." in prompt
+
+
 @pytest.mark.parametrize("evidence", [[], ["A cell contains one and only one value."]])
 def test_revise_returns_validated_single_question(evidence: list[str]) -> None:
     revised = {"question_text": "Quy tắc nào của dạng chuẩn 1 (1NF)?", "options": [
@@ -123,6 +135,31 @@ def test_new_distractors_preserves_validated_stem_and_correct_options(correct, c
         assert f"exactly {correct} option(s) with isCorrect true" in build_revise_prompt(request)
         result = asyncio.run(generator.revise(request))
         assert result.model_dump() == {"question_text": stem, "options": options}
+
+
+@pytest.mark.parametrize("action", ["EASIER", "HARDER", "STANDALONE"])
+@pytest.mark.parametrize("correct", [2, 3])
+def test_revision_keeps_the_original_number_of_correct_options(action: str, correct: int) -> None:
+    request = ReviseRequest.model_validate({
+        "question_text": "Which statements are true?",
+        "options": [{"text": f"Option {i}", "isCorrect": i < 3} for i in range(4)],
+        "question_type": "MULTIPLE_CHOICE", "action": action,
+    })
+    revised = {
+        "question_text": "Which of the following statements hold?",
+        "options": [{"text": f"Revised option {i}", "isCorrect": i < correct} for i in range(4)],
+    }
+
+    class Provider:
+        async def generate(self, prompt: str) -> str:
+            return json.dumps({"questions": [revised]})
+
+    generator = QuestionGenerator(Provider())
+    if correct == 2:
+        with pytest.raises(InvalidQuestionsError):
+            asyncio.run(generator.revise(request))
+    else:
+        assert asyncio.run(generator.revise(request)).model_dump() == revised
 
 
 @pytest.mark.parametrize("flags", [[False] * 4, [True, True, False, False]])
