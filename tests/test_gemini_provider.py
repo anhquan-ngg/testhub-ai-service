@@ -93,6 +93,43 @@ def test_sdk_retries_503_and_reuses_client(monkeypatch) -> None:
     assert calls[0]["generationConfig"]["responseMimeType"] == "application/json"
 
 
+def test_sdk_accepts_essay_shape_in_structured_text_response(monkeypatch) -> None:
+    def handler(request):
+        schema = json.loads(request.content)["generationConfig"]["responseSchema"]
+        fields = schema["properties"]["questions"]["items"]["properties"]
+        assert fields["correct_answer"]["type"] == "STRING" and fields["correct_answer"]["nullable"] is True
+        assert fields["options"].get("min_items", 0) == 0
+        essay = {"question_text": "Write the required input order.", "options": [], "correct_answer": "Sorted"}
+        return httpx.Response(200, json={"candidates": [{
+            "content": {"parts": [{"text": json.dumps({"questions": [essay]})}], "role": "model"},
+            "finishReason": "STOP",
+        }]})
+
+    install_transport(monkeypatch, handler)
+    body = {"text": PAYLOAD["text"], "question_configs": [
+        {"question_type": "ESSAY", "question_format": "KNOWLEDGE", "count": 1},
+    ]}
+    with TestClient(create_app(SETTINGS)) as client:
+        response = client.post("/internal/generate", headers=HEADERS, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["questions"][0]["correct_answer"] == "Sorted"
+
+
+def test_sdk_revision_keeps_choice_only_structured_schema(monkeypatch) -> None:
+    def handler(request):
+        schema = json.loads(request.content)["generationConfig"]["responseSchema"]
+        fields = schema["properties"]["questions"]["items"]["properties"]
+        assert "correct_answer" not in fields
+        assert fields["options"]["min_items"] == fields["options"]["max_items"] == 4
+        return success_response()
+
+    install_transport(monkeypatch, handler)
+    body = {**json.loads(QUESTION_JSON)["questions"][0], "question_type": "SINGLE_CHOICE", "action": "STANDALONE"}
+    with TestClient(create_app(SETTINGS)) as client:
+        response = client.post("/internal/rag/revise", headers=HEADERS, json=body)
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("unsupported_slots", [[], [{"slot": 1, "reason": "INSUFFICIENT_EVIDENCE"}]])
 def test_grounded_sdk_evidence_refusal_does_not_fallback(monkeypatch, unsupported_slots) -> None:
     from app.providers.fallback import FallbackProvider

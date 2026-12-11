@@ -8,8 +8,8 @@ from google import genai
 from google.genai import errors, types
 
 from app.config import Settings
-from app.providers.base import ProviderError, ProviderTimeoutError
-from app.schemas.question import GeminiQuestionList
+from app.providers.base import ChoiceRevisionPrompt, ProviderError, ProviderTimeoutError
+from app.schemas.question import GeminiChoiceQuestionList, GeminiQuestionList
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,8 @@ class GeminiProvider:
 
     async def generate(self, prompt: str) -> str:
         """Generate structured JSON using the application's shared SDK client."""
-        return await self._generate(prompt, GeminiQuestionList)
+        schema = GeminiChoiceQuestionList if isinstance(prompt, ChoiceRevisionPrompt) else GeminiQuestionList
+        return await self._generate(str(prompt), schema)
 
     async def generate_grounded(self, prompt: str) -> str:
         """Use a separate structured schema without changing the text contract."""

@@ -8,8 +8,8 @@ This is a standalone Python repository, not a Python worker inside the NestJS ap
 
 ## Key Features
 
-- Generate `SINGLE_CHOICE` and `MULTIPLE_CHOICE` questions with ordered cognitive-level slots and four distinct options. Text requests default to Vietnamese and can opt into English.
-- Draft revision uses the configured generation provider even with RAG disabled. All actions validate the original answer count and reject provider revisions that change it. `NEW_DISTRACTORS` preserves the exact stem and correct option texts; quality or language preferences apply only to the incorrect options.
+- Generate `SINGLE_CHOICE`, `MULTIPLE_CHOICE`, and `ESSAY` questions in ordered cognitive-level slots. `ESSAY` is short fill-in with one canonical answer, not long-form writing. Text requests default to Vietnamese and can opt into English.
+- Choice-only draft revision uses the configured generation provider even with RAG disabled. All actions validate the original answer count and reject provider revisions that change it. `NEW_DISTRACTORS` preserves the exact stem and correct option texts; quality or language preferences apply only to the incorrect options.
 - Select Gemini or an OpenAI-compatible 9Router generation adapter; optionally fall back from 9Router to Gemini for eligible availability failures only.
 - Extract PDF pages and PPTX slides/optional notes with original positions, hashes, text offsets, and per-unit diagnostics. Explicit, plan-targeted supplemental vision OCR is optional; ordinary extraction never calls it.
 - Index and retrieve owner-scoped document chunks using Google embeddings and PostgreSQL/pgvector.
@@ -276,7 +276,7 @@ The local `/internal/rag/evidence-check` uses no generation or embedding call. A
 - Only authorized `READY` owner/index/profile scopes are searchable. Revocation tombstones, fenced indexing leases, and pre/post-I/O scope checks prevent stale access.
 - Outlines are editable source-wide heuristics, not paid semantic plans or a guarantee of document completeness. Thin heading scopes may borrow a preceding substantive overview only within their chapter, including an overview containing the chapter's only heading. Existing saved plans are not silently rewritten.
 - Text generation accepts 20-20000 characters and an optional topic of at most 200 characters. Use 1-20 `question_configs` rows, each count 1-20, with 1-20 total questions. Legacy `question_format` + `count` is accepted only without `question_configs`.
-- Types are `SINGLE_CHOICE` and `MULTIPLE_CHOICE`, not essay. Cognitive levels are `KNOWLEDGE`, `UNDERSTANDING`, `APPLYING`, and `ADVANCED`; single-choice has one correct option, multiple-choice two or three.
+- Text, unplanned RAG and planned RAG support `SINGLE_CHOICE`, `MULTIPLE_CHOICE`, and `ESSAY`; cognitive levels remain `KNOWLEDGE`, `UNDERSTANDING`, `APPLYING`, and `ADVANCED`. Legacy `question_format` + `count` still requests single-choice only.
 - Grounded success has 1-20 questions and `quality_status=UNASSESSED`. Exact citations prove source provenance, not semantic entailment, answer correctness, or full-document coverage. Quotes referencing the same chunk are validated individually and merged only into an exact contiguous span of at most 600 characters.
 - Planned slot context is isolated and ordered; plans require exactly one index and at most 20 items/20 total questions. Two chunks of at most 1800 bytes per item fit within the 72 KB context budget. Generation is atomic: no partial drafts, automatic semantic retries, automatic batch splitting, evidence-triggered provider fallback, or automatic bank commit. NestJS/frontend own review and explicit approval.
 
@@ -284,7 +284,7 @@ In grounded generation, a valid model evidence refusal, including legacy empty-q
 
 ## Contract `POST /internal/generate`
 
-The request rows expand into ordered slots. The server supplies each slot's type and cognitive level; a single-choice slot requires exactly one correct option, while a multiple-choice slot requires two or three. Do not combine `question_configs` with the legacy `question_format`/`count` fields.
+The request rows expand into ordered slots. The server supplies each slot's type and cognitive level. Both choice types return four distinct options and `correct_answer: null`; a single-choice slot requires exactly one correct option, while a multiple-choice slot requires two or three. `ESSAY` returns `options: []` and one trimmed, nonempty, single-line `correct_answer` of at most 200 Unicode code points. The stem asks for one exact response and specifies case, units, or formatting where needed. Provide the answer as plain text exactly as the student should type it, without Markdown or LaTeX wrappers. No alternate answers, rubric, or grading change. Do not combine `question_configs` with the legacy `question_format`/`count` fields.
 
 Optional `generation_options` works with either blueprint form. `output_language` is `vi` (default) or `en`; `reading_level` is `GENERAL` (default), `BASIC`, or `ACADEMIC`; `teacher_note` is optional text up to 500 characters after trimming. Omitting the object or sending `null` preserves Vietnamese output. These preferences shape wording and topic emphasis only; facts must still come from `text`, and the answer rules and response format stay the same.
 
@@ -294,10 +294,11 @@ Example request (synthetic source text):
 
 ```json
 {
-  "text": "Stacks use LIFO ordering; queues use FIFO ordering.",
+  "text": "Stacks use last-in, first-out (LIFO) ordering; queues use first-in, first-out (FIFO) ordering.",
   "question_configs": [
     {"question_type": "SINGLE_CHOICE", "question_format": "KNOWLEDGE", "count": 1},
-    {"question_type": "MULTIPLE_CHOICE", "question_format": "UNDERSTANDING", "count": 1}
+    {"question_type": "MULTIPLE_CHOICE", "question_format": "UNDERSTANDING", "count": 1},
+    {"question_type": "ESSAY", "question_format": "KNOWLEDGE", "count": 1}
   ],
   "generation_options": {"output_language": "en", "reading_level": "BASIC"}
 }
@@ -331,6 +332,13 @@ Example response (illustrative only, not a provider result):
         {"text": "Stacks use FIFO", "isCorrect": false},
         {"text": "Queues use LIFO", "isCorrect": false}
       ]
+    },
+    {
+      "question_text": "Write the four-letter acronym for first-in, first-out ordering.",
+      "question_type": "ESSAY",
+      "question_format": "KNOWLEDGE",
+      "correct_answer": "FIFO",
+      "options": []
     }
   ]
 }

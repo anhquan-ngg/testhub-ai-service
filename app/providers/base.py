@@ -16,6 +16,10 @@ class ProviderTimeoutError(ProviderError):
     """An upstream model call exceeded its configured timeout."""
 
 
+class ChoiceRevisionPrompt(str):
+    """A prompt that requests the choice-only structured output schema."""
+
+
 class QuestionProvider(Protocol):
     async def generate(self, prompt: str) -> str:
         """Generate a JSON string from the given prompt."""

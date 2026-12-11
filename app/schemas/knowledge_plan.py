@@ -48,7 +48,7 @@ class PlanItem(QuestionConfig):
 class EvidenceCheckItem(StrictModel):
     id: str = Field(min_length=1, max_length=100)
     source_units: list[SourceUnit] = Field(min_length=1, max_length=1000)
-    question_type: Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE"] = "SINGLE_CHOICE"
+    question_type: Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE", "ESSAY"] = "SINGLE_CHOICE"
     question_format: Literal["KNOWLEDGE", "UNDERSTANDING", "APPLYING", "ADVANCED"] = "KNOWLEDGE"
     knowledge_title: str | None = Field(default=None, max_length=200)
     objective: str | None = Field(default=None, max_length=400)
