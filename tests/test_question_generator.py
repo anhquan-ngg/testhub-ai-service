@@ -119,7 +119,7 @@ def test_question_configs_reject_answers_for_the_wrong_slot_type(answers) -> Non
 
 
 @pytest.mark.parametrize("change", [
-    {"question_configs": [{"question_type": "ESSAY", "question_format": "KNOWLEDGE", "count": 1}]},
+    {"question_configs": [{"question_type": "SHORT_ANSWER", "question_format": "KNOWLEDGE", "count": 1}]},
     {"question_configs": [{"question_type": "SINGLE_CHOICE", "question_format": "KNOWLEDGE", "count": 11}] * 2},
     {"question_configs": [{"question_type": "SINGLE_CHOICE", "question_format": "KNOWLEDGE", "count": 1}] * 21},
     {"question_configs": []},
@@ -134,6 +134,66 @@ def test_blueprint_rejects_unsupported_or_ambiguous_configs(change) -> None:
 
     with pytest.raises(ValidationError):
         GenerateRequest.model_validate({"text": "Binary search works on sorted input.", **change})
+
+
+@pytest.mark.parametrize(("question_type", "provider_question"), [
+    ("ESSAY", {"options": []}),
+    ("ESSAY", {"options": [], "correct_answer": None}),
+    ("ESSAY", {"options": [], "correct_answer": " \t "}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\nFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\u2028FIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1cFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1dFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1eFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "\U0001f680" * 201}),
+    ("ESSAY", {"options": [], "correct_answer": ["LIFO"]}),
+    ("ESSAY", {"correct_answer": "LIFO"}),
+    ("ESSAY", {**output(), "correct_answer": "LIFO"}),
+    ("SINGLE_CHOICE", {"options": []}),
+    ("SINGLE_CHOICE", {**output(), "correct_answer": "LIFO"}),
+    ("SINGLE_CHOICE", {"options": output()["options"][:3]}),
+])
+def test_generation_rejects_incompatible_answer_shapes(question_type, provider_question) -> None:
+    class Provider:
+        async def generate(self, prompt):
+            return json.dumps({"questions": [{"question_text": "Which principle?", **provider_question}]})
+
+    command = GenerateRequest(
+        text="Stacks use the LIFO ordering principle.",
+        question_configs=[{"question_type": question_type, "question_format": "KNOWLEDGE", "count": 1}],
+    )
+    with pytest.raises(InvalidQuestionsError):
+        asyncio.run(QuestionGenerator(Provider()).generate(command))
+
+
+def test_short_answer_pattern_rejects_every_python_line_boundary_and_keeps_single_lines() -> None:
+    from pydantic import TypeAdapter, ValidationError
+    from app.schemas.question import ShortAnswer
+
+    adapter = TypeAdapter(ShortAnswer)
+    boundaries = [chr(code) for code in range(0x110000) if len(f"a{chr(code)}b".splitlines()) > 1]
+    assert {"\x1c", "\x1d", "\x1e"} <= set(boundaries)
+    for boundary in boundaries:
+        with pytest.raises(ValidationError):
+            adapter.validate_python(f"LIFO{boundary}FIFO")
+    for answer in ("LIFO", "n < 4", "x\u00a0=\u00a01", "Tên: Stack (LIFO)", "\U0001f680"):
+        assert adapter.validate_python(answer) == answer
+
+def test_essay_answer_trims_and_counts_unicode_code_points() -> None:
+    answer = "\U0001f680" * 200
+
+    class Provider:
+        async def generate(self, prompt):
+            return json.dumps({"questions": [
+                {"question_text": "Name the item.", "options": [], "correct_answer": " " + answer + " "},
+            ]})
+
+    command = GenerateRequest(
+        text="The launch symbol is a rocket emoji.",
+        question_configs=[{"question_type": "ESSAY", "question_format": "KNOWLEDGE", "count": 1}],
+    )
+    draft = asyncio.run(QuestionGenerator(Provider()).generate(command)).questions[0]
+    assert draft.correct_answer == answer
 
 
 def test_legacy_format_and_count_become_single_choice_slots() -> None:

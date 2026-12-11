@@ -77,31 +77,31 @@ không thêm file này vào Git. Quy tắc này áp dụng cho mọi yêu cầu 
 
 - GenerateRequest and GroundedGenerateRequest share QuestionBlueprint: either
   ordered question_configs [{question_type, question_format, count}] (1-20 rows,
-  total <=20, SINGLE_CHOICE|MULTIPLE_CHOICE) or the legacy question_format+count
+  total <=20, SINGLE_CHOICE|MULTIPLE_CHOICE|ESSAY) or the legacy question_format+count
   (single choice). Both forms together are rejected; use request.slots().
-- Prompts list one slot per question; check_slots validates count and the
-  correct-option rule per position (single: exactly 1; multiple: 2-3 of 4).
-  Output type/format come from the slot, never from the model.
-- All generation prompts include numeric option/correct/distractor budgets per
-  slot (target 1/3 for single, 2/2 for multiple); the SDK schema requires 4 options.
-  Keep the 2-3 correct-option validator for multiple-choice compatibility. Answer
-  failures log only slot/type/count metadata, never answer text or provider JSON.
-- Both text-generation.v1 fixtures use question_configs; keep them identical.
-  Legacy text requests also accept optional `generation_options` using the shared
-  style schema. Default to Vietnamese without adding a conflicting language rule
-  when English is selected; wording preferences never relax source or answer rules.
-  ESSAY generation is not supported.
+- Prompts list one slot per question; check_slots validates count and answer
+  shape per position. Output type/format come from the slot, never from the model.
+  Choice has exactly four distinct options (single: exactly 1 correct; multiple: 2-3)
+  and `correct_answer: null`. `ESSAY` is short fill-in: empty options and one
+  trimmed, nonempty, single-line canonical answer of at most 200 Unicode code points.
+  Do not generate rubrics or change grading; AI revision remains choice-only.
+- Generation prompts include numeric option/correct/distractor budgets per slot
+  (target 1/3 for single, 2/2 for multiple, zero options for ESSAY). Provider schemas
+  support both answer shapes; shared validation enforces the requested slot type.
+  Answer failures log only slot/type/count metadata, never answer text or provider JSON.
+- Keep both text-generation.v1 baseline choice fixtures identical. Legacy text
+  requests also accept optional `generation_options` using the shared style schema.
+  Default to Vietnamese without a conflicting language rule when English is selected;
+  wording preferences never relax source or answer rules.
 
 ## Grounded document question generation (2026-10-23)
 
 - POST /internal/rag/generate implements rag-generation.v1, authenticated with the
   existing token. GroundedGeneration retrieves authorized READY chunks, shares
   QuestionGenerator admission/provider/deadline and rechecks full scope afterward.
-- GeminiProvider.generate_grounded uses a separate structured response schema;
-  text-generation.v1 stays unchanged. Validate exact count, distinct questions,
-  four options per question, exactly one correct answer for SINGLE_CHOICE or
-  two or three for MULTIPLE_CHOICE as required by each slot, known chunk IDs
-  and exact nonblank evidence quotes.
+- GeminiProvider.generate_grounded uses a separate structured response schema.
+  Enforce the same per-slot answer rules as text generation, along with exact
+  count, distinct questions, known chunk IDs and exact nonblank evidence quotes.
 - Citations include original source chunks/positions/hashes. UNASSESSED is explicit:
   quote matching does not establish answer entailment, factual accuracy or full-file
   coverage. Never fabricate citations or fall back to general knowledge.
@@ -254,8 +254,8 @@ Contract văn bản `text-generation.v1` đã thống nhất qua `contracts/text
 - Lifespan sở hữu settings và Gemini client dùng chung cho mỗi process; không đọc env hoặc tạo connection pool cho từng request. Service quản lý semaphore và deadline tổng; API dependencies xử lý token, exception handler tập trung ánh xạ lỗi HTTP.
 - Retry SDK có giới hạn qua `GEMINI_MAX_ATTEMPTS`, nằm trong deadline `GENERATION_TIMEOUT_MS`; timeout phải trả 504 và giải phóng suất xử lý. Log upstream chỉ ghi loại exception/mã HTTP/giai đoạn, không log message hoặc traceback chứa dữ liệu nguồn. Cleanup client không được che lỗi request.
 - `providers/base.py` là contract chung cho các LLM; `LLM_PROVIDER` chọn `gemini` (mặc định) hoặc `9router` (`providers/nine_router.py`, httpx không streaming, `ROUTER_*`), không fallback ngầm. Validation đầu ra vẫn nằm ở `QuestionGenerator`. Tách embedding khỏi LLM provider: RAG vẫn dùng `GEMINI_API_KEY`.
-- Kiểm tra cấu trúc và ngữ nghĩa tối thiểu của đầu ra: số câu, loại/mức nhận thức hợp lệ, số phương án, đúng một đáp án cho câu `SINGLE_CHOICE` và 2–3 đáp án cho `MULTIPLE_CHOICE` theo từng vị trí cấu hình, câu rỗng/trùng. JSON hợp lệ chưa chứng minh câu hỏi đúng kiến thức; giảng viên vẫn phải duyệt.
-- Sinh câu hỗ trợ **một đáp án và nhiều đáp án** theo `question_configs`, văn bản qua API cũ và PDF/PPTX qua RAG có trích dẫn.
+- Kiểm tra cấu trúc và ngữ nghĩa tối thiểu của đầu ra: số câu, loại/mức nhận thức hợp lệ, quy tắc đáp án theo loại câu ở từng vị trí cấu hình, câu rỗng/trùng. JSON hợp lệ chưa chứng minh câu hỏi đúng kiến thức; giảng viên vẫn phải duyệt.
+- Sinh câu hỗ trợ `SINGLE_CHOICE`, `MULTIPLE_CHOICE` và `ESSAY` theo `question_configs`, văn bản qua API cũ và PDF/PPTX qua RAG có trích dẫn.
   DOCX, provider khác và OCR là bước sau. Giữ `text-generation.v1` tương thích.
 - Kiểm thử logic thuần và xử lý lỗi bằng provider giả lập; chỉ chạy smoke test API thật khi có key và người dùng yêu cầu. Không gọi API trả phí trong unit test. Xem `requirements-dev.txt` và `tests/`.
 - Không đưa API key, token, tài liệu nhạy cảm hay toàn bộ prompt vào log. Cấu hình lấy từ biến môi trường; `.env.example` chỉ chứa tên biến và giá trị mẫu vô hại. Thêm `.gitignore` trước khi tạo `.env` thật.

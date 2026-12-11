@@ -1,12 +1,22 @@
 """Request and response contracts aligned with TestHub's question model."""
 
 from enum import Enum
-from typing import Annotated, Literal, NamedTuple, Self
+from typing import Annotated, ClassVar, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 MAX_TOTAL_QUESTIONS = 20
 MAX_QUESTION_CONFIGS = 20
+MAX_SHORT_ANSWER_LENGTH = 200
+ANSWER_DESCRIPTION = (
+    f"One trimmed, nonempty, single-line canonical answer of at most {MAX_SHORT_ANSWER_LENGTH} Unicode code points "
+    "for ESSAY; null for choice questions."
+)
+OPTIONS_DESCRIPTION = "Empty for ESSAY; exactly four distinct options for a choice question."
+ShortAnswer = Annotated[str, Field(
+    min_length=1, max_length=MAX_SHORT_ANSWER_LENGTH,
+    pattern=r"^[^\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+$",
+)]
 
 
 class QuestionFormat(str, Enum):
@@ -19,14 +29,21 @@ class QuestionFormat(str, Enum):
 class QuestionType(str, Enum):
     SINGLE_CHOICE = "SINGLE_CHOICE"
     MULTIPLE_CHOICE = "MULTIPLE_CHOICE"
+    ESSAY = "ESSAY"
 
 
-def answers_match(question_type: QuestionType, options: list["QuestionOption"]) -> bool:
-    """SINGLE_CHOICE has one correct option; MULTIPLE_CHOICE has two or more, never all."""
+def answers_match(
+    question_type: QuestionType, options: list["QuestionOption"], correct_answer: str | None = None,
+) -> bool:
+    """Check the answer shape and correct-option count for the requested type."""
+    if question_type is QuestionType.ESSAY:
+        return not options and correct_answer is not None
+    if len(options) != 4 or correct_answer is not None:
+        return False
     correct = sum(option.isCorrect for option in options)
     if question_type is QuestionType.SINGLE_CHOICE:
         return correct == 1
-    return 2 <= correct < len(options)
+    return 2 <= correct <= 3
 
 
 class QuestionConfig(BaseModel):
@@ -120,15 +137,15 @@ class RawQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
     question_text: str = Field(min_length=1, max_length=2_000)
-    options: list[QuestionOption] = Field(min_length=4, max_length=4)
+    options: list[QuestionOption] = Field(max_length=4, description=OPTIONS_DESCRIPTION)
+    correct_answer: ShortAnswer | None = Field(default=None, description=ANSWER_DESCRIPTION)
 
-    # The required number of correct options depends on the requested slot type;
-    # QuestionGenerator checks it position by position.
+    # QuestionGenerator checks the answer shape and counts against each requested slot.
     @model_validator(mode="after")
-    def check_options(self) -> "RawQuestion":
+    def check_options(self) -> Self:
         normalized = [option.text.casefold() for option in self.options]
-        if len(set(normalized)) != len(normalized):
-            raise ValueError("A question must have four distinct options")
+        if normalized and (len(normalized) != 4 or len(set(normalized)) != 4):
+            raise ValueError("A choice question must have four distinct options")
         return self
 
 
@@ -145,15 +162,24 @@ class RawQuestionList(BaseModel):
         return self
 
 
+class RawChoiceQuestion(RawQuestion):
+    options: list[QuestionOption] = Field(min_length=4, max_length=4)
+    correct_answer: ClassVar[None] = None
+
+
+class RawChoiceQuestionList(RawQuestionList):
+    questions: list[RawChoiceQuestion]
+
+
 class GeneratedQuestion(RawQuestion):
     question_type: QuestionType = QuestionType.SINGLE_CHOICE
     question_format: QuestionFormat
-    correct_answer: None = None
+    correct_answer: ShortAnswer | None = Field(description=ANSWER_DESCRIPTION)
 
     @model_validator(mode="after")
     def check_answers(self) -> Self:
-        if not answers_match(self.question_type, self.options):
-            raise ValueError("Correct options do not match the question type")
+        if not answers_match(self.question_type, self.options, self.correct_answer):
+            raise ValueError("Answers do not match the question type")
         return self
 
 
@@ -168,7 +194,7 @@ class ReviseRequest(BaseModel):
 
     question_text: str = Field(min_length=1, max_length=2_000)
     options: list[QuestionOption] = Field(min_length=4, max_length=4)
-    question_type: QuestionType = Field(strict=False)
+    question_type: Literal[QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE]
     action: Literal["EASIER", "HARDER", "NEW_DISTRACTORS", "STANDALONE"]
     evidence: list[Annotated[str, Field(min_length=1, max_length=600)]] = Field(default_factory=list, max_length=3)
     generation_options: GenerationOptions | None = None
@@ -193,9 +219,18 @@ class GeminiOption(BaseModel):
 
 class GeminiQuestion(BaseModel):
     question_text: str
-    options: list[GeminiOption] = Field(min_length=4, max_length=4,
-        description="Exactly four distinct options. Follow the requested slot's true/false counts; multiple-choice slots need multiple true flags.")
+    options: list[GeminiOption] = Field(max_length=4, description=OPTIONS_DESCRIPTION)
+    correct_answer: ShortAnswer | None = Field(description=ANSWER_DESCRIPTION)
 
 
 class GeminiQuestionList(BaseModel):
     questions: list[GeminiQuestion]
+
+
+class GeminiChoiceQuestion(BaseModel):
+    question_text: str
+    options: list[GeminiOption] = Field(min_length=4, max_length=4)
+
+
+class GeminiChoiceQuestionList(BaseModel):
+    questions: list[GeminiChoiceQuestion]

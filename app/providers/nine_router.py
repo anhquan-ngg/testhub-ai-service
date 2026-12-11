@@ -9,9 +9,9 @@ import httpx
 from pydantic import BaseModel
 
 from app.config import Settings
-from app.providers.base import ProviderError, ProviderTimeoutError, ProviderUnavailableError
+from app.providers.base import ChoiceRevisionPrompt, ProviderError, ProviderTimeoutError, ProviderUnavailableError
 from app.schemas.grounded_generation import RawGroundedGenerationOutcome
-from app.schemas.question import RawQuestionList
+from app.schemas.question import RawChoiceQuestionList, RawQuestionList
 
 logger = logging.getLogger(__name__)
 MAX_RESPONSE_BYTES = 1_048_576
@@ -27,7 +27,11 @@ def _strict_objects(node: object) -> None:
     if isinstance(node, dict):
         if node.get("type") == "object":
             node["additionalProperties"] = False
-            node["required"] = list(node.get("properties", {}))
+            properties = node.get("properties", {})
+            node["required"] = list(properties)
+            # Strict structured output requires these properties and does not accept defaults.
+            for schema in properties.values():
+                schema.pop("default", None)
         for child in node.values():
             _strict_objects(child)
     elif isinstance(node, list):
@@ -61,7 +65,8 @@ class NineRouterProvider:
 
     async def generate(self, prompt: str) -> str:
         """Generate text drafts; the shared generator validates slots and answers."""
-        return await self._generate(prompt, RawQuestionList)
+        schema = RawChoiceQuestionList if isinstance(prompt, ChoiceRevisionPrompt) else RawQuestionList
+        return await self._generate(prompt, schema)
 
     async def generate_grounded(self, prompt: str) -> str:
         """Generate grounded/planned drafts without changing citation validation."""

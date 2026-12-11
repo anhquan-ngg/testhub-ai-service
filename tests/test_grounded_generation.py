@@ -221,16 +221,23 @@ def test_grounded_question_configs_follow_requested_order(context):
         single=value["questions"][0]
         multiple={**single,"question_text":"Which statements describe a stack?",
             "options":[{"text":text,"isCorrect":i<2} for i,text in enumerate(["LIFO","Last in first out","FIFO","Sorted"])]}
-        value["questions"]=[multiple,single]
+        essay={**single,"question_text":"Write the acronym for a stack's ordering principle.",
+               "options":[],"correct_answer":" LIFO "}
+        value["questions"]=[multiple,essay,single]
         return value
     provider.change=change
     configs=[{"question_type":"MULTIPLE_CHOICE","question_format":"UNDERSTANDING","count":1},
+             {"question_type":"ESSAY","question_format":"KNOWLEDGE","count":1},
              {"question_type":"SINGLE_CHOICE","question_format":"KNOWLEDGE","count":1}]
     legacy={k:v for k,v in body.items() if k not in ("count","question_format")}
     response=client.post("/internal/rag/generate",headers=headers,json={**legacy,"question_configs":configs})
     assert response.status_code==200,response.text
-    assert [(q["question_type"],q["question_format"]) for q in response.json()["questions"]]==[
-        ("MULTIPLE_CHOICE","UNDERSTANDING"),("SINGLE_CHOICE","KNOWLEDGE")]
+    questions=response.json()["questions"]
+    assert [(q["question_type"],q["question_format"]) for q in questions]==[
+        ("MULTIPLE_CHOICE","UNDERSTANDING"),("ESSAY","KNOWLEDGE"),("SINGLE_CHOICE","KNOWLEDGE")]
+    assert questions[1]["options"]==[] and questions[1]["correct_answer"]=="LIFO"
+    assert questions[1]["citations"][0]["quote"]==SOURCE
+    assert questions[0]["correct_answer"] is questions[2]["correct_answer"] is None
     # A swapped answer pattern violates the requested slot types and is rejected.
     provider.change=lambda value:{"questions":list(reversed(change(value)["questions"]))}
     response=client.post("/internal/rag/generate",headers=headers,json={**legacy,"question_configs":configs})

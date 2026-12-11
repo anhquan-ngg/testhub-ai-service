@@ -100,6 +100,10 @@ def test_strict_schema_closes_every_object() -> None:
 
     post(SETTINGS, handler)
     schema = seen[0]["response_format"]["json_schema"]["schema"]
+    question = schema["$defs"]["RawQuestion"]
+    answer = question["properties"]["correct_answer"]
+    assert "correct_answer" in question["required"] and "default" not in answer
+    assert {branch["type"] for branch in answer["anyOf"]} == {"string", "null"}
 
     def walk(node):
         if isinstance(node, dict):
@@ -114,6 +118,21 @@ def test_strict_schema_closes_every_object() -> None:
                 walk(child)
 
     walk(schema)
+
+
+def test_revision_uses_choice_only_schema() -> None:
+    def handler(request):
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
+        fields = schema["$defs"]["RawChoiceQuestion"]["properties"]
+        assert "correct_answer" not in fields
+        assert fields["options"]["minItems"] == fields["options"]["maxItems"] == 4
+        return completion()
+
+    body = {"question_text": "Which option is correct?", "question_type": "SINGLE_CHOICE", "action": "STANDALONE",
+            "options": [{"text": str(i), "isCorrect": i == 0} for i in range(4)]}
+    with TestClient(build_app(SETTINGS, handler)) as client:
+        response = client.post("/internal/rag/revise", headers=HEADERS, json=body)
+    assert response.status_code == 200, response.text
 
 
 def test_json_object_mode_embeds_schema_in_prompt() -> None:

@@ -185,6 +185,8 @@ def test_evidence_check_endpoint_flags_toc_only_and_substantive_items():
 @pytest.mark.parametrize('kind,level,expected', [
     ('SINGLE_CHOICE', 'KNOWLEDGE', 'OK'),
     ('MULTIPLE_CHOICE', 'KNOWLEDGE', 'INSUFFICIENT_DEPTH'),
+    ('ESSAY', 'KNOWLEDGE', 'OK'),
+    ('ESSAY', 'APPLYING', 'INSUFFICIENT_DEPTH'),
     ('SINGLE_CHOICE', 'APPLYING', 'INSUFFICIENT_DEPTH'),
 ])
 def test_local_evidence_considers_type_level_and_deduplicates_facts(kind, level, expected):
@@ -241,13 +243,14 @@ class Provider:
         slots=json.loads(prompt.split('Slots:\n',1)[1]);questions=[]
         for i,slot in enumerate(slots):
             chunk=slots[0 if self.borrow else i]['excerpts'][0]
-            assert slot['index']==i+1 and slot['option_count']==4
+            essay=slot['question_type']=='ESSAY'
+            assert slot['index']==i+1 and slot['option_count']==(0 if essay else 4)
             assert 'cognitive_level' not in slot and slot['cognitive_task'].split(':')[0] in ('Recall','Understand','Apply','Analyze/evaluate')
             assert 'cognitive_task' in prompt and 'unsupported_slots' in prompt
             correct=slot['correct_option_count']
-            assert correct== (1 if slot['question_type']=='SINGLE_CHOICE' else 2)
-            assert correct+slot['incorrect_option_count']==4
-            questions.append({'question_text':f'Question {i}: {slot["knowledge"]}?','options':[{'text':str(j),'isCorrect':j<(1 if self.wrong_answers else correct)} for j in range(4)],'citations':[{'chunk_id':chunk['chunk_id'],'quote':chunk['text']}]})
+            assert correct=={'ESSAY':0,'SINGLE_CHOICE':1,'MULTIPLE_CHOICE':2}[slot['question_type']]
+            assert correct+slot['incorrect_option_count']==slot['option_count']
+            questions.append({'question_text':f'Question {i}: {slot["knowledge"]}?','options':[{'text':str(j),'isCorrect':j<(1 if self.wrong_answers else correct)} for j in range(slot['option_count'])],'citations':[{'chunk_id':chunk['chunk_id'],'quote':chunk['text']}],**({'correct_answer':' FIFO '} if essay else {})})
         if self.callback:await self.callback()
         return json.dumps({'questions':questions})
     async def generate(self,prompt):raise AssertionError('No text fallback')
@@ -265,6 +268,37 @@ def planned():
         configs=[{'question_type':'SINGLE_CHOICE','question_format':'KNOWLEDGE','count':1}]*2
         body={'owner_id':str(req.scope.owner_id),'profile_id':req.profile_id,'index_ids':[str(req.index_id)],'query':'Data structures','top_k':8,'question_configs':configs,'plan_items':[{**config,'id':f'cell-{i}','knowledge_title':title,'objective':f'Explain {title}','source_units':[{'kind':'PAGE','position':i+1}]} for i,(config,title) in enumerate(zip(configs,['Stack','Queue']))]}
         yield client,provider,repo,req,body,headers
+
+
+def test_planned_essay_is_bound_to_its_slot_citations_and_refusal(planned, monkeypatch):
+    client, provider, _, _, body, headers = planned
+    body['question_configs'][1] = {**body['question_configs'][1], 'question_type': 'ESSAY'}
+    body['plan_items'][1]['question_type'] = 'ESSAY'
+    response = client.post('/internal/rag/generate', headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    choice, essay = response.json()['questions']
+    assert choice['correct_answer'] is None and len(choice['options']) == 4
+    assert (essay['question_type'], essay['question_format'], essay['plan_item_id']) == ('ESSAY', 'KNOWLEDGE', 'cell-1')
+    assert essay['options'] == [] and essay['correct_answer'] == 'FIFO'
+    assert essay['citations'][0]['quote'] == 'Queue uses FIFO.'
+
+    provider.borrow = True
+    response = client.post('/internal/rag/generate', headers=headers, json=body)
+    assert response.status_code == 502
+    assert response.json()['detail']['code'] == 'RAG_OUTPUT_INVALID'
+
+    async def refuse(prompt):
+        provider.calls += 1
+        return json.dumps({'questions': [], 'unsupported_slots': [{'slot': 2, 'reason': 'INSUFFICIENT_EVIDENCE'}]})
+
+    monkeypatch.setattr(provider, 'generate_grounded', refuse)
+    response = client.post('/internal/rag/generate', headers=headers, json=body)
+    assert response.status_code == 422
+    assert response.json()['detail'] == {
+        'code': 'RAG_INSUFFICIENT_EVIDENCE', 'retryable': False,
+        'diagnostics': {'issues': [{'slot': 2, 'reason': 'INSUFFICIENT_EVIDENCE'}]},
+    }
+    assert provider.calls == 3
 
 
 @pytest.mark.parametrize('use_plan', [False, True])
