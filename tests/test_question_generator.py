@@ -142,6 +142,9 @@ def test_blueprint_rejects_unsupported_or_ambiguous_configs(change) -> None:
     ("ESSAY", {"options": [], "correct_answer": " \t "}),
     ("ESSAY", {"options": [], "correct_answer": "LIFO\nFIFO"}),
     ("ESSAY", {"options": [], "correct_answer": "LIFO\u2028FIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1cFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1dFIFO"}),
+    ("ESSAY", {"options": [], "correct_answer": "LIFO\x1eFIFO"}),
     ("ESSAY", {"options": [], "correct_answer": "\U0001f680" * 201}),
     ("ESSAY", {"options": [], "correct_answer": ["LIFO"]}),
     ("ESSAY", {"correct_answer": "LIFO"}),
@@ -162,6 +165,19 @@ def test_generation_rejects_incompatible_answer_shapes(question_type, provider_q
     with pytest.raises(InvalidQuestionsError):
         asyncio.run(QuestionGenerator(Provider()).generate(command))
 
+
+def test_short_answer_pattern_rejects_every_python_line_boundary_and_keeps_single_lines() -> None:
+    from pydantic import TypeAdapter, ValidationError
+    from app.schemas.question import ShortAnswer
+
+    adapter = TypeAdapter(ShortAnswer)
+    boundaries = [chr(code) for code in range(0x110000) if len(f"a{chr(code)}b".splitlines()) > 1]
+    assert {"\x1c", "\x1d", "\x1e"} <= set(boundaries)
+    for boundary in boundaries:
+        with pytest.raises(ValidationError):
+            adapter.validate_python(f"LIFO{boundary}FIFO")
+    for answer in ("LIFO", "n < 4", "x\u00a0=\u00a01", "Tên: Stack (LIFO)", "\U0001f680"):
+        assert adapter.validate_python(answer) == answer
 
 def test_essay_answer_trims_and_counts_unicode_code_points() -> None:
     answer = "\U0001f680" * 200

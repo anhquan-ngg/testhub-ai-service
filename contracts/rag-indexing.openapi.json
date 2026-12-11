@@ -1786,7 +1786,7 @@
                 "type": "string",
                 "maxLength": 200,
                 "minLength": 1,
-                "pattern": "^[^\\n\\r\\x0b\\x0c\\x85\\u2028\\u2029]+$"
+                "pattern": "^[^\\n\\r\\x0b\\x0c\\x1c-\\x1e\\x85\\u2028\\u2029]+$"
               },
               {
                 "type": "null"

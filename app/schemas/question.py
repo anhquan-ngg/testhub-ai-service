@@ -15,7 +15,7 @@ ANSWER_DESCRIPTION = (
 OPTIONS_DESCRIPTION = "Empty for ESSAY; exactly four distinct options for a choice question."
 ShortAnswer = Annotated[str, Field(
     min_length=1, max_length=MAX_SHORT_ANSWER_LENGTH,
-    pattern=r"^[^\n\r\x0b\x0c\x85\u2028\u2029]+$",
+    pattern=r"^[^\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+$",
 )]
 
 
